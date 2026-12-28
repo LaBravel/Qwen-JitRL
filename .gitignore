@@ -1,0 +1,16 @@
+# dependencies
+node_modules/
+
+# local secrets / runtime artifacts (the deployment data lives outside this repo)
+api-key.txt
+*.key
+logs/
+*.log
+*.bak
+*.bak-*
+
+# editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

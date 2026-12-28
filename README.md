@@ -1,0 +1,242 @@
+# Qwen4-8G-JitRL
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+Portable, open-source launcher for a local inference stack:
+
+```text
+DSH / OpenAI-compatible harness
+        │
+        ▼
+JitRL API  :8090
+        │
+        ▼
+Strata     :8080  (Qwen4-35B-A3B UD-IQ4_XS, 1M context,
+                   DFlash2, 8 GiB expert RAM, SSD tier, CPU vision)
+```
+
+Repository: <https://github.com/LaBravel/Qwen-JitRL>
+
+## Features
+
+- **Portable deployment folder** — copy the whole `Qwen4-8G-JitRL\` folder to
+  another Windows PC and run `app\start.ps1`; no installer, no config file
+- **JitRL API** — standalone OpenAI-compatible `/v1/chat/completions` with
+  candidate generation, cross-request memory, reweighting, streaming, and
+  `POST /jitrl/feedback`
+- **Strata backend** — Qwen4-35B-A3B UD-IQ4_XS, 1M context, DFlash2 drafting,
+  8 GiB expert RAM budget, SSD-tier experts, CPU vision
+- **Loop guard** — repeated actions are penalized in the reweighting step instead
+  of being dropped, so the evolver still sees them
+- **Floating text overlay** — transparent, resizable, 2 Hz CPU / GPU / RAM /
+  VRAM readout of the stack's own processes
+
+The runtime binaries and the ~52 GB of model data are **not** part of this
+repository; they live in `runtime\` and `strata-data\` next to it.
+
+## Repository layout
+
+`app\` is the source repository (the directory a git client tracks). It sits
+inside the deployment folder next to the runtime binaries and model data, which
+are never versioned:
+
+```text
+Qwen4-8G-JitRL\                deployment folder (copy this whole folder)
+├─ app\                        this repository — code only
+│  ├─ start.ps1                start Strata + JitRL API + floating overlay
+│  ├─ stop.ps1                 stop overlay + JitRL API + Strata
+│  ├─ src\server.mjs           OpenAI-compatible JitRL API
+│  ├─ src\memory.js            cross-request memory + reweighting
+│  ├─ src\package.json
+│  ├─ README.md  LICENSE  .gitignore
+├─ runtime\                    Strata CLI/engine + Node runtime   (not versioned)
+├─ strata-data\                models, packs, DFlash2, JitRL state (not versioned)
+├─ localappdata\               portable Strata launch state        (not versioned)
+├─ logs\                       launcher / overlay logs             (not versioned)
+└─ api-key.txt                 local API key                       (not versioned)
+```
+
+Only two user-facing scripts are needed, and there is no config file, no
+installer and no packaged `.exe`. All editable parameters are at the top of
+`start.ps1`.
+
+## Git
+
+```powershell
+cd app
+git init
+git add .
+git commit -m "Qwen4-8G-JitRL: JitRL API + portable launcher"
+```
+
+`.gitignore` keeps secrets, logs, `node_modules` and `*.bak*` out of the
+repository. `runtime\`, `strata-data\`, `localappdata\` and `api-key.txt` live
+one level above the repository and are not reachable from `git add .`.
+
+## Portable folder
+
+Copy the **whole `Qwen4-8G-JitRL` folder** (app + runtime + strata-data +
+localappdata + api-key.txt) to another Windows PC and run `app\start.ps1`. The
+folder carries:
+
+```text
+runtime\strata\control      Strata CLI + bundled Python
+runtime\strata\components   Strata engine + strata-vision
+runtime\node\node.exe       Node runtime for JitRL API
+strata-data\Models\...      Qwen4 GGUF shards + mmproj
+strata-data\models\...      prepared trunk / expert profile
+strata-data\packs\...       Strata pack + tokenizer
+strata-data\dflash2\...     DFlash2 pack + draft vocabulary
+strata-data\jitrl\...       JitRL memory / trajectories / policy logs
+localappdata\Strata\...     portable launch/runtime state
+app\src\...                 JitRL API source (this repository)
+api-key.txt                 local API key used by Strata and JitRL
+```
+
+Requirements on the target PC:
+
+- Windows
+- an NVIDIA GPU/driver capable of the 8 GB profile (or edit the profile for
+  another machine)
+- the folder can be copied to any path; `start.ps1` uses `$PSScriptRoot` for the
+  code and `$StackRoot` (its parent directory) for runtime/model data, and
+  re-creates its own launch state inside that folder
+
+The model files are hard-linked into this folder on the source machine to avoid
+duplicating the ~60 GB. A normal folder copy (Explorer/robocopy/zip) copies the
+actual file contents to the target PC.
+
+## Start / stop
+
+From the repository (or use `.\app\start.ps1` from the deployment root):
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\stop.ps1
+```
+
+`start.ps1` starts the model directly, without needing the Strata UI or a saved
+preset:
+
+- Strata is started from `runtime\strata\control\bin\strata.cmd`
+- model comes from `strata-data\Models\Qwen4-35B-A3B-UD-IQ4_XS`
+- `--data-dir` is `strata-data`
+- model cache/engine state is kept inside `localappdata`
+- JitRL API is started from `src\server.mjs`
+- the overlay is started as a hidden child process of `start.ps1`
+
+## Parameters to edit
+
+Top of `start.ps1`:
+
+```powershell
+$StackRoot        = Split-Path -Parent $PSScriptRoot   # deployment root
+$ModelPath        = Join-Path $StackRoot 'strata-data\Models\Qwen4-35B-A3B-UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf'
+$CustomLabel      = 'Qwen4-35B-A3B UD-IQ4_XS'
+$DataDir          = Join-Path $StackRoot 'strata-data'
+$StrataCli        = Join-Path $StackRoot 'runtime\strata\control\bin\strata.cmd'
+$QwenModel        = 'qwen4-35b-a3b-custom-qwen4-35b-a3b-ud-iq4-xs'
+$QwenPort         = 8080
+$KeyFile          = Join-Path $StackRoot 'api-key.txt'
+$JitRlPort        = 8090
+$JitRlModel       = 'qwen4-jitrl'
+$NodeExe          = Join-Path $StackRoot 'runtime\node\node.exe'
+$StateDir         = Join-Path $StackRoot 'strata-data\jitrl'
+$OverlayRefreshHz = 2
+```
+
+Changing the port only requires editing `start.ps1`. `-StackRoot` can also be
+passed explicitly if the deployment folder is arranged differently. For
+DSH/harness, update the base URL to match `$JitRlPort`:
+
+```yaml
+baseURL: http://127.0.0.1:8090/v1
+model: qwen4-jitrl
+```
+
+## JitRL API source
+
+- `src\server.mjs` — standalone HTTP service (no DSH plugin): `/v1/chat/completions`,
+  candidate generation, JitRL reweighting, `/jitrl/feedback`
+- `src\memory.js` — memory store, task/action keys, `reweight()`
+- `src\package.json` — `"type": "module"`, `npm start` runs `node server.mjs`
+
+Run it manually with the same environment variables `start.ps1` sets
+(`QWEN4_BASE_URL`, `QWEN4_MODEL`, `STRATA_QWEN4_API_KEY`, `JITRL_MEMORY_PATH`,
+`JITRL_TRAJECTORY_PATH`, `JITRL_POLICY_LOG_DIR`, …).
+
+## Floating overlay
+
+Text only:
+
+```text
+Qwen4-8G-JitRL
+CPU   12.3%
+GPU   34.0%
+RAM   18.4 GB
+VRAM  6.8 GB
+```
+
+- Values are **used by this stack**, not the whole PC:
+  - `strata.exe`, `strata-vision.exe`
+  - Strata `serve.server` / `strata_control.runtime` Python processes
+  - JitRL API Node process from `strata-data\jitrl\api.pid`
+- Windows GPU Engine / GPU Process Memory counters are filtered by those PIDs
+- **2 Hz** refresh by default (`$OverlayRefreshHz = 2`)
+- **Transparent, borderless background** (WinForms transparency key; no chart
+  or image rendering)
+- Drag the text to move; drag any window edge or the bottom-right `◢` to resize
+- `×` closes the overlay process
+- `stop.ps1` also stops the overlay
+
+## JitRL loop guard
+
+The API no longer lets JitRL memory replay old answers/tool calls, but it does
+**not** discard candidates. Repetition is a negative reward term in the
+JitRL reweighting step, so the candidate remains available to the evolver:
+
+- tracks the recent assistant actions in the current conversation
+- applies a repetition penalty to **memory text candidates**, memory tool
+  candidates, and freshly generated candidates that repeat a recent action
+- keeps all candidates in the reweighting/evolution path; none are filtered
+  out for repetition
+- adds a short “do not repeat these exact actions” block to the policy prompt
+- prefers fresh policy candidates when memory and policy scores tie
+- repairs common Qwen JSON defects (unescaped quotes/newlines inside strings)
+  before falling back to the direct model
+
+The policy log records these counters:
+
+```json
+"repetition": {
+  "penalizedMemoryRepeats": 0,
+  "memoryTextCandidates": 0,
+  "chosenPenalty": 0,
+  "warningCount": 0
+}
+```
+
+## Harness interface
+
+`start.ps1` prints:
+
+```text
+baseURL : http://127.0.0.1:8090/v1
+model   : qwen4-jitrl
+apiKey  : from api-key.txt
+context : 1048576
+input   : text, image
+```
+
+DSH provider: `strata-qwen4-jitrl`, display name `Qwen4-8G-JitRL`.
+
+## Image / video
+
+- Image understanding is enabled (`--vision cpu`, `mmproj-BF16.gguf`).
+- Video understanding is not a native Strata input. It needs a separate
+  decode/frame-sampling stage that turns video into multiple images. That stage
+  is not included in these two scripts.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
