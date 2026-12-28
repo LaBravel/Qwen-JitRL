@@ -1,6 +1,6 @@
 # Qwen4-8G-JitRL
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
 
 Portable, open-source launcher for a local inference stack:
 
@@ -239,4 +239,6 @@ DSH provider: `strata-qwen4-jitrl`, display name `Qwen4-8G-JitRL`.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Apache License 2.0 — the same license as the open-source
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) model. See
+[LICENSE](LICENSE) for the full text.
