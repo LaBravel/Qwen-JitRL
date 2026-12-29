@@ -154,6 +154,39 @@ baseURL: http://127.0.0.1:8090/v1
 model: qwen4-jitrl
 ```
 
+## Performance profile (12 GB stack budget)
+
+`start.ps1` is tuned for the RTX 5060 Laptop 8 GB / 32 GB RAM box while keeping
+the whole stack (strata, strata-vision, both Python helpers, the JitRL API node
+and the overlay) under 12 GiB working set:
+
+```text
+resident-budget-gib=6    pinned experts in RAM (~5.6 GiB actual), leaves room for caches
+prompt-cache=6           checkpoints every ~16k tokens; a 100k prompt is reused in ~0.5 s
+conversation-cache-mib=512
+prefill=4096             engine clamps to 2304 to fit the expert cache
+draft-conf=0.80          DFlash2 window confidence, ~82-86% draft acceptance
+draft-cap=6
+kv-resident=20480
+expert-cache=3000
+host-core=last
+pool-affinity=p-cores
+adapt-async=1
+```
+
+Measured with this profile (reasoning off decode benchmark):
+
+- decode: ~24-25 tok/s on ~320-token answers, draft acceptance 82-86%
+- cold prefill: ~1000 tok/s (34k tokens in ~34 s, 97k tokens in ~97 s)
+- 97k-token conversation: extension and small rewrite reuse 97,281 tokens in
+  ~0.5 s
+- stack working set after a long conversation: ~11.4 GiB total
+
+Trade-offs: `resident-budget-gib` above 6, a larger `prompt-cache`, or a larger
+`conversation-cache-mib` can push the stack over 12 GiB. Higher `draft-conf`
+(0.9) reduces draft count and measured slower; lower values (0.4-0.7) give
+lower acceptance. `prefill=auto` was slower (700-930 tok/s).
+
 ## JitRL API source
 
 - `src\server.mjs` — standalone HTTP service (no DSH plugin): `/v1/chat/completions`,
