@@ -200,6 +200,12 @@ JitRL reweighting step, so the candidate remains available to the evolver:
   candidates, and freshly generated candidates that repeat a recent action
 - counts repeated actions over a long history window (default 400 actions),
   not just the last 12, so slow alternation loops are penalized too
+- a repeated action cannot cash in a positive memory advantage: its learned
+  reward from an earlier state is clamped to ≤ 0 for the current step
+- repeated memory candidates get an extra `JITRL_MEMORY_REPEAT_PENALTY`
+  (default 0.5); while any non-repeated candidate exists, a repeated one is
+  capped strictly below the best non-repeated candidate, so an old answer can
+  never be replayed as this turn's answer
 - keeps all candidates in the reweighting/evolution path; none are filtered
   out for repetition
 - adds a short “do not repeat these exact actions” block to the policy prompt
@@ -267,6 +273,7 @@ looping forever. The policy log records it under `repetition.loopBreaker` and
 
 Other knobs: `JITRL_POLICY_CONTEXT_TOKENS` (default 800000),
 `JITRL_REPETITION_HISTORY_WINDOW` (default 400),
+`JITRL_MEMORY_REPEAT_PENALTY` (default 0.5),
 `JITRL_FINALIZE_MAX_TOKENS` (default 4096),
 `JITRL_POLICY_REASONING_MAX_TOKENS` (default 8192).
 

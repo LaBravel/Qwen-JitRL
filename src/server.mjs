@@ -51,6 +51,7 @@ const CONFIG = {
   memoryAlpha: Number(env.JITRL_MEMORY_ALPHA || 5),
   memoryMaxExtra: Number(env.JITRL_MEMORY_MAX_EXTRA || 3),
   memoryPriorPenalty: Number(env.JITRL_MEMORY_PRIOR_PENALTY || 0.2),
+  memoryRepeatPenalty: Number(env.JITRL_MEMORY_REPEAT_PENALTY || 0.5),
   repetitionWindow: Math.max(1, Number(env.JITRL_REPETITION_WINDOW || 12)),
   // Penalty counts look at a much longer history than the "do not repeat"
   // warning block: a loop that alternates between a few actions is still a loop.
@@ -97,6 +98,7 @@ const REWEIGHT_CONFIG = {
   memoryLambda: CONFIG.memoryLambda,
   memoryAlpha: CONFIG.memoryAlpha,
   memoryMaxExtra: CONFIG.memoryMaxExtra,
+  memoryRepeatPenalty: CONFIG.memoryRepeatPenalty,
 }
 
 // ---------- logging ----------
@@ -844,25 +846,24 @@ async function preparePolicy(body, signal) {
       reason: toolStreak >= CONFIG.maxToolSteps ? 'tool-budget' : 'repeat-limit',
       toolStreak, maxRepeat, limit: CONFIG.maxToolSteps, repeatLimit: CONFIG.loopRepeatLimit, forced: false,
     }
-    // If the policy already chose a text answer, use it: it already ends the
-    // turn, so no extra final-answer generation is needed.
-    if (chosen.kind === 'tool') {
-      try {
-        const final = await synthesizeFinalAnswer(harnessSystem, selection.messages, {
-          toolStreak, maxRepeat, limit: CONFIG.maxToolSteps, effort: requestedEffort,
-        }, signal)
-        if (final?.text) {
-          finalChosen = {
-            kind: 'text', text: final.text, source: 'loop-breaker', index: 0, confidence: 100,
-            z: 0, z_updated: 0, repetitionPenalty: 0, repeatedInConversation: 0,
-          }
-          if (final.reasoning) answerReasoning = final.reasoning
-          loopInfo.forced = true
+    // Always write a real final answer once the breaker trips: when the tool
+    // candidates are repeats, the only non-repeated candidate left may be an
+    // intermediate narration, which must not end the turn as the answer.
+    try {
+      const final = await synthesizeFinalAnswer(harnessSystem, selection.messages, {
+        toolStreak, maxRepeat, limit: CONFIG.maxToolSteps, effort: requestedEffort,
+      }, signal)
+      if (final?.text) {
+        finalChosen = {
+          kind: 'text', text: final.text, source: 'loop-breaker', index: 0, confidence: 100,
+          z: 0, z_updated: 0, repetitionPenalty: 0, repeatedInConversation: 0,
         }
-      } catch (error) {
-        loopInfo.error = String(error)
-        log('loop breaker finalize failed:', String(error))
+        if (final.reasoning) answerReasoning = final.reasoning
+        loopInfo.forced = true
       }
+    } catch (error) {
+      loopInfo.error = String(error)
+      log('loop breaker finalize failed:', String(error))
     }
   }
   const repetition = {

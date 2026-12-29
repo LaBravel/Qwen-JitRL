@@ -151,13 +151,33 @@ export async function reweight(candidates, entries, config, state, key, embedder
   const memoryPriorPenalty = Number(config.memoryPriorPenalty ?? 0)
   const repetitionPenalty = Number(config.repetitionPenalty ?? 0.8)
   const repetitionMaxPenalty = Number(config.repetitionMaxPenalty ?? 4)
+  const memoryRepeatPenalty = Number(config.memoryRepeatPenalty ?? 0.5)
   const repetitionCounts = config.repetitionCounts instanceof Map ? config.repetitionCounts : new Map()
+
+  // Final guarantee: while any non-repeated candidate exists, a repeated one
+  // must rank strictly below the best of them. It stays in the pool (and in
+  // the evolver's view), just never wins until the conversation moves on.
+  const ensureRepeatedLose = () => {
+    const fresh = out.filter((c) => !(c.repeatedInConversation > 0))
+    if (!fresh.length) return
+    const best = Math.max(...fresh.map((c) => (Number.isFinite(c.z_updated) ? c.z_updated : -Infinity)))
+    if (!Number.isFinite(best)) return
+    for (const c of out) {
+      if (c.repeatedInConversation > 0) c.z_updated = Math.min(c.z_updated ?? 0, best - 1e-6)
+    }
+  }
 
   const applyRepetitionPenalty = (candidate) => {
     const k = candidate.actionKey ?? actionKey(candidate)
     const count = Number(repetitionCounts.get(k) ?? 0)
     let penalty = candidate.source === 'memory' ? memoryPriorPenalty : 0
-    if (count > 0) penalty += Math.min(repetitionMaxPenalty, repetitionPenalty * Math.min(count, 5))
+    if (count > 0) {
+      penalty += Math.min(repetitionMaxPenalty, repetitionPenalty * Math.min(count, 5))
+      // A replayed memory action is worse than a freshly proposed repeat: it
+      // was already executed in this conversation and is being pushed again by
+      // its old reward. Keep it in the pool, but with an extra penalty.
+      if (candidate.source === 'memory') penalty += memoryRepeatPenalty
+    }
     candidate.repetitionPenalty = penalty
     candidate.repeatedInConversation = count
     if (penalty) candidate.z_updated = (candidate.z_updated ?? 0) - penalty
@@ -238,6 +258,7 @@ export async function reweight(candidates, entries, config, state, key, embedder
       c.z_updated = c.z
       applyRepetitionPenalty(c)
     }
+    ensureRepeatedLose()
     return {
       candidates: out,
       summary: { neighbors: 0, added, V: 0, maxAbs: 0, similaritySource, embeddingModel: embedder?.model ?? null },
@@ -271,11 +292,19 @@ export async function reweight(candidates, entries, config, state, key, embedder
   for (const c of out) {
     const k = c.actionKey ?? actionKey(c)
     const a = adv.get(k) ?? 0
+    const count = Number(repetitionCounts.get(k) ?? 0)
     c.advantage = a
     c.normalized_advantage = maxAbs > 0 ? a / maxAbs : 0
-    c.z_updated = c.z + beta * c.normalized_advantage
+    c.repeatedInConversation = count
+    // A repeated action must not cash in a positive memory advantage: that
+    // advantage was earned in an earlier state, not in the current one. Without
+    // this clamp, advantage (+beta) can cancel the repetition penalty and a
+    // replayed old answer wins the selection again.
+    const advantageTerm = count > 0 ? Math.min(0, beta * c.normalized_advantage) : beta * c.normalized_advantage
+    c.z_updated = c.z + advantageTerm
     applyRepetitionPenalty(c)
   }
+  ensureRepeatedLose()
   return {
     candidates: out,
     summary: {
