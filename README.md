@@ -207,10 +207,38 @@ JitRL reweighting step, so the candidate remains available to the evolver:
 - repairs common Qwen JSON defects (unescaped quotes/newlines inside strings)
   before falling back to the direct model
 
-The policy head is given the **newest** part of the conversation (default
-60000 characters, plus the original user request) instead of the oldest 18000
-characters. This keeps recent tool results and the current state visible even
-after the conversation grows to hundreds of thousands of tokens.
+The policy head receives the harness request in **native form**: the DSH
+system prompt (skills, AGENTS rules, workspace instructions), the full
+conversation messages with their original roles and tool results, and the full
+tool definitions. Nothing is summarized away to a small custom prompt; the
+budget is 800000 estimated tokens (`JITRL_POLICY_CONTEXT_TOKENS`), and DSH
+itself compacts the surface at 80% of the 1M window. Only if the estimated
+total exceeds that budget does the API keep the newest messages plus the first
+user request and drop the oldest middle messages.
+
+## Thinking / reasoning
+
+Qwen4 can return `reasoning_content`. The API forwards the client's
+`reasoning_effort` to the policy / final-answer call and returns the resulting
+`reasoning_content` in both the JSON response and as a stream delta before the
+tool call or content. Reasoning tokens count toward `max_tokens`, so the
+policy call raises its budget to `JITRL_POLICY_REASONING_MAX_TOKENS`
+(default 8192) when thinking is on.
+
+The DSH provider must declare the ability; otherwise DSH treats the model as
+non-reasoning and never displays a thinking block. In the provider profile:
+
+```yaml
+strata-qwen4-jitrl:
+  reasoning: high            # default level
+  models:
+    - id: qwen4-jitrl
+      reasoningEfforts:
+        off: "off"
+        low: "low"
+        high: "high"
+        xhigh: "xhigh"
+```
 
 A hard loop breaker forces a final answer when:
 
@@ -237,9 +265,10 @@ looping forever. The policy log records it under `repetition.loopBreaker` and
 }
 ```
 
-Other knobs: `JITRL_POLICY_CONTEXT_CHARS` (default 60000),
+Other knobs: `JITRL_POLICY_CONTEXT_TOKENS` (default 800000),
 `JITRL_REPETITION_HISTORY_WINDOW` (default 400),
-`JITRL_FINALIZE_MAX_TOKENS` (default 4096).
+`JITRL_FINALIZE_MAX_TOKENS` (default 4096),
+`JITRL_POLICY_REASONING_MAX_TOKENS` (default 8192).
 
 ## Harness interface
 

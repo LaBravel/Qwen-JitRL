@@ -9,7 +9,8 @@
  * POST /jitrl/feedback, which is the API-level equivalent of the DSH plugin's
  * evaluator.
  */
-import { createServer } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
 import { readFile, writeFile, mkdir } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -56,9 +57,10 @@ const CONFIG = {
   repetitionHistoryWindow: Math.max(1, Number(env.JITRL_REPETITION_HISTORY_WINDOW || 400)),
   repetitionPenalty: Number(env.JITRL_REPETITION_PENALTY || 0.8),
   repetitionMaxPenalty: Number(env.JITRL_REPETITION_MAX_PENALTY || 4),
-  // Policy head context: keep the newest messages (and the original task), not
-  // the oldest ones. 60000 chars is ~20k tokens and fits the 1M context model.
-  policyContextChars: Math.max(4000, Number(env.JITRL_POLICY_CONTEXT_CHARS || 60000)),
+  // Policy head context: pass the harness conversation through in full (native
+  // messages, system prompt and tools) up to the model's 1M window. DSH itself
+  // compacts at 80% of contextWindow, so this budget is only a safety fallback.
+  policyContextTokens: Math.max(8000, Number(env.JITRL_POLICY_CONTEXT_TOKENS || 800000)),
   // Loop breaker: stop investigating and write the final answer after this many
   // tool calls without an assistant text, or after one action repeats this often.
   maxToolSteps: Math.max(1, Number(env.JITRL_MAX_TOOL_STEPS || 40)),
@@ -67,8 +69,8 @@ const CONFIG = {
   policyAnalysis: env.JITRL_POLICY_ANALYSIS !== '0',
   maxTokens: Number(env.JITRL_POLICY_MAX_TOKENS || 1600),
   temperature: Number(env.JITRL_POLICY_TEMPERATURE || 0.7),
-  timeoutMs: Number(env.JITRL_TIMEOUT_MS || 600000),
-  policyTimeoutMs: Number(env.JITRL_POLICY_TIMEOUT_MS || 600000),
+  timeoutMs: Number(env.JITRL_TIMEOUT_MS || 1800000),
+  policyTimeoutMs: Number(env.JITRL_POLICY_TIMEOUT_MS || 1800000),
   autoEvaluate: String(env.JITRL_AUTO_EVALUATE || 'off').toLowerCase(), // off (default) | llm
   evaluatorMaxTokens: Number(env.JITRL_EVALUATOR_MAX_TOKENS || 400),
   evaluatorTimeoutMs: Number(env.JITRL_EVALUATOR_TIMEOUT_MS || 300000),
@@ -111,20 +113,47 @@ async function readJson(path, fallback) {
 }
 
 // ---------- upstream ----------
-async function upstream(body, timeoutMs) {
-  if (!CONFIG.upstreamKey) throw new Error('QWEN4_API_KEY / STRATA_QWEN4_API_KEY is empty')
-  const res = await fetch(`${CONFIG.upstreamBase}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      authorization: `Bearer ${CONFIG.upstreamKey}`,
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs || CONFIG.timeoutMs),
+// node:http/https instead of fetch: undici's fetch aborts with a 300 s
+// headers timeout, and a 1M-context prefill or a queued Strata request can
+// legitimately take longer than that.
+function upstream(body, timeoutMs) {
+  if (!CONFIG.upstreamKey) return Promise.reject(new Error('QWEN4_API_KEY / STRATA_QWEN4_API_KEY is empty'))
+  return new Promise((resolve, reject) => {
+    const url = new URL(`${CONFIG.upstreamBase}/chat/completions`)
+    const payload = Buffer.from(JSON.stringify(body))
+    const requestFn = url.protocol === 'https:' ? httpsRequest : httpRequest
+    const req = requestFn(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'content-length': payload.length,
+        authorization: `Bearer ${CONFIG.upstreamKey}`,
+      },
+    }, (res) => {
+      const chunks = []
+      res.on('data', (chunk) => chunks.push(chunk))
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8')
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          reject(new Error(`upstream ${res.statusCode}: ${text.slice(0, 600)}`))
+          return
+        }
+        try {
+          resolve(JSON.parse(text))
+        } catch (error) {
+          reject(error)
+        }
+      })
+      res.on('error', reject)
+    })
+    const timer = setTimeout(() => req.destroy(new Error('upstream timeout')), timeoutMs || CONFIG.timeoutMs)
+    req.on('close', () => clearTimeout(timer))
+    req.on('error', (error) => {
+      clearTimeout(timer)
+      reject(error)
+    })
+    req.end(payload)
   })
-  const text = await res.text()
-  if (!res.ok) throw new Error(`upstream ${res.status}: ${text.slice(0, 600)}`)
-  return JSON.parse(text)
 }
 
 // ---------- OpenAI <-> internal helpers ----------
@@ -212,10 +241,9 @@ function messageChunk(message) {
   return `[${role}]\n${truncate(text, role === 'user' ? 6000 : 5000)}`
 }
 
-// The policy head must see the CURRENT state. Walk from the newest message
-// backwards within the budget, then prepend the original user request so the
-// task itself never drops out of the window.
-function serializeConversationChunks(messages, limit = CONFIG.policyContextChars) {
+// Compact text view used by the evaluator and logs only. The policy call itself
+// gets the native conversation messages (see selectConversationMessages).
+function serializeConversationChunks(messages, limit = 30000) {
   const all = (messages ?? []).filter((m) => m && m.role !== 'system')
   const picked = []
   const pickedIdx = new Set()
@@ -243,20 +271,91 @@ function serializeConversationChunks(messages, limit = CONFIG.policyContextChars
   return chunks
 }
 
+// Rough token estimate: CJK characters count as ~1 token, everything else as
+// ~4 characters per token. Good enough to stay under the 1M window.
+function estimateTokens(text) {
+  let cjk = 0
+  let other = 0
+  for (const ch of String(text ?? '')) {
+    const cp = ch.codePointAt(0)
+    const isCjk = (cp >= 0x2e80 && cp <= 0x9fff) || (cp >= 0xac00 && cp <= 0xd7af) ||
+      (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xff00 && cp <= 0xffef) || (cp >= 0x3000 && cp <= 0x303f)
+    if (isCjk) cjk++
+    else other++
+  }
+  return cjk + Math.ceil(other / 4)
+}
+
+function estimateMessageTokens(message) {
+  let text = textOfContent(message?.content)
+  for (const call of Array.isArray(message?.tool_calls) ? message.tool_calls : []) {
+    text += ` ${call.function?.name ?? call.name ?? ''} ${call.function?.arguments ?? call.arguments ?? ''}`
+  }
+  return estimateTokens(text) + 8
+}
+
+// Native messages for the policy call. DSH already compacts its own surface at
+// 80% of the 1M window, so normally everything fits. Only when the estimated
+// total exceeds the budget do we keep the newest messages plus the first user
+// request, and drop the oldest middle messages.
+function selectConversationMessages(messages, budgetTokens = CONFIG.policyContextTokens) {
+  const convo = (messages ?? []).filter((m) => m && m.role !== 'system')
+  const sizes = convo.map(estimateMessageTokens)
+  const total = sizes.reduce((a, b) => a + b, 0)
+  if (total <= budgetTokens) return { messages: convo, omitted: 0, estimatedTokens: total }
+  const picked = new Set()
+  let used = 0
+  const firstUser = convo.findIndex((m) => m.role === 'user')
+  if (firstUser >= 0) {
+    picked.add(firstUser)
+    used += sizes[firstUser]
+  }
+  for (let i = convo.length - 1; i >= 0; i--) {
+    if (picked.has(i)) continue
+    if (used + sizes[i] > budgetTokens) break
+    picked.add(i)
+    used += sizes[i]
+  }
+  const chosen = convo.filter((_, i) => picked.has(i))
+  return { messages: chosen, omitted: convo.length - chosen.length, estimatedTokens: used }
+}
+
 function serializeConversation(messages) {
   return serializeConversationChunks(messages).join('\n\n')
 }
 
 function serializeTools(tools) {
-  return (tools ?? []).slice(0, 40).map((t) => {
+  return (tools ?? []).slice(0, 80).map((t) => {
     const params = JSON.stringify(t.parameters ?? {})
-    return `- ${t.name}: ${truncate(t.description ?? '', 280)}\n  parameters: ${truncate(params, 1000)}`
+    return `- ${t.name}: ${truncate(t.description ?? '', 6000)}\n  parameters: ${truncate(params, 6000)}`
   }).join('\n')
 }
 
 function truncate(value, max) {
   const s = typeof value === 'string' ? value : String(value ?? '')
   return s.length <= max ? s : s.slice(0, max) + '...[truncated]'
+}
+
+const REASONING_FIELDS = ['reasoning_content', 'reasoning', 'reasoning_text']
+
+function extractReasoning(message) {
+  for (const field of REASONING_FIELDS) {
+    const value = message?.[field]
+    if (typeof value === 'string' && value.trim()) return value
+  }
+  return ''
+}
+
+// DSH sends reasoning_effort from the provider's reasoningEfforts map. Qwen4
+// accepts off/low/high/xhigh; map the other DSH levels onto the nearest one.
+function resolveReasoningEffort(body) {
+  const raw = body?.reasoning_effort ?? body?.reasoning?.effort ?? env.JITRL_POLICY_REASONING_EFFORT ?? 'none'
+  const v = String(raw ?? '').trim().toLowerCase()
+  if (v === 'xhigh' || v === 'high' || v === 'low' || v === 'off' || v === 'none') return v
+  if (v === 'minimal') return 'low'
+  if (v === 'medium') return 'high'
+  if (v === 'max') return 'xhigh'
+  return 'none'
 }
 
 function repairInnerJsonQuotes(input) {
@@ -482,31 +581,37 @@ const FINALIZE_SYSTEM = `You are the final-answer writer for an autonomous codin
 
 // Loop breaker: stop the tool loop and force a real final answer instead of
 // another tool call (or another "I will search ..." narration).
-async function synthesizeFinalAnswer(conversationChunks, info) {
-  const conversation = conversationChunks.join('\n\n')
+async function synthesizeFinalAnswer(harnessSystem, conversationMessages, info) {
+  const reasoningEffort = info.effort && info.effort !== 'none'
+    ? info.effort
+    : (env.JITRL_FINALIZE_REASONING_EFFORT || 'none')
+  const finalSystem = `${harnessSystem ? `${harnessSystem}\n\n---\n\n` : ''}${FINALIZE_SYSTEM}`
   const request = {
     model: CONFIG.upstreamModel,
     messages: [
-      { role: 'system', content: FINALIZE_SYSTEM },
+      { role: 'system', content: finalSystem },
+      ...conversationMessages,
       {
         role: 'user',
-        content: `PROGRESS: ${info.toolStreak} consecutive tool calls without an assistant text (limit ${info.limit}); most repeated single action ${info.maxRepeat}x.\n\nWrite the final answer to the user now.\n\nCONVERSATION\n${conversation}`,
+        content: `PROGRESS: ${info.toolStreak} consecutive tool calls without an assistant text (limit ${info.limit}); most repeated single action ${info.maxRepeat}x.\n\nWrite the final answer to the user now.`,
       },
     ],
     temperature: 0.2,
     max_tokens: Number(env.JITRL_FINALIZE_MAX_TOKENS || 4096),
-    reasoning_effort: env.JITRL_FINALIZE_REASONING_EFFORT || 'none',
+    reasoning_effort: reasoningEffort,
     stream: false,
   }
   const data = await upstream(request, CONFIG.policyTimeoutMs)
-  const text = String(data?.choices?.[0]?.message?.content ?? '').trim()
+  const message = data?.choices?.[0]?.message ?? {}
+  const text = String(message.content ?? '').trim()
   if (!text) throw new Error('loop breaker produced an empty final answer')
-  return text
+  return { text, reasoning: extractReasoning(message) }
 }
 
 async function preparePolicy(body) {
   const tools = normalizeTools(body.tools)
   const messages = Array.isArray(body.messages) ? body.messages : []
+  const requestedEffort = resolveReasoningEffort(body)
   const internal = toInternalMessages(messages)
   const recent = recentAssistantActions(internal, CONFIG.repetitionWindow)
   const history = recentAssistantActions(internal, CONFIG.repetitionHistoryWindow)
@@ -529,34 +634,45 @@ async function preparePolicy(body) {
     ? `RECENT ACTIONS (do not emit any of these exact actions again; change approach, inspect the current state, or answer the user):\n${repeated.join('\n')}`
     : ''
   const progressText = `PROGRESS: ${toolStreak} consecutive tool call(s) since the last assistant text (limit ${CONFIG.maxToolSteps}); most repeated single action ${maxRepeat}x (limit ${CONFIG.loopRepeatLimit}).${loopDetected ? '\nLOOP BREAKER: stop investigating. Write the final answer from what has already been gathered; state clearly what could not be verified.' : ''}`
-  const conversationChunks = serializeConversationChunks(messages)
-  const conversation = conversationChunks.join('\n\n')
+  const harnessSystem = messages
+    .filter((m) => m?.role === 'system')
+    .map((m) => textOfContent(m?.content))
+    .filter((t) => t.trim())
+    .join('\n\n')
+  const selection = selectConversationMessages(messages, CONFIG.policyContextTokens)
+  // Compact text view for the evaluator and logs; the policy call itself gets
+  // the native messages.
+  const conversation = serializeConversationChunks(messages, 30000).join('\n\n')
   const toolText = serializeTools(tools)
   const imageParts = collectImageParts(messages)
-  const stable = `AVAILABLE TOOLS\n${toolText}\n\nDecide the next action. Existing tool results and the user's request are authoritative. If the task is complete, include a text candidate. Return exactly ${CONFIG.policyCandidates} candidates and best_action. The following user messages contain any attached images and the current conversation.`
-  const promptExtra = `${guardText ? `${guardText}\n\n` : ''}${progressText}`
-  const prompt = `${stable}\n\nCURRENT CONVERSATION\n${conversation}${imageParts.length ? `\n\n[${imageParts.length} attached image(s)]` : ''}\n\n${promptExtra}`
+  const policySystem = `${harnessSystem ? `${harnessSystem}\n\n---\n\n` : ''}${POLICY_SYSTEM}`
+  const instruction = [
+    `AVAILABLE TOOLS\n${toolText}`,
+    guardText,
+    progressText,
+    `CONTEXT: ${selection.messages.length} conversation message(s) attached, ${selection.omitted} older message(s) omitted (budget ${CONFIG.policyContextTokens} estimated tokens).`,
+    `Decide the next action for the conversation above. Existing tool results and the user's request are authoritative. If the task is complete, include a text candidate. Return exactly ${CONFIG.policyCandidates} candidates and best_action as compact JSON only.`,
+  ].filter(Boolean).join('\n\n')
+  // Log a small summary instead of the (potentially ~1M token) full prompt.
+  const prompt = `[system ${policySystem.length} chars; conversation ${selection.messages.length} messages, ${selection.omitted} omitted, ~${selection.estimatedTokens} estimated tokens]\n\n${truncate(instruction, 6000)}`
+  const policyMessages = [
+    { role: 'system', content: policySystem },
+    ...selection.messages,
+    { role: 'user', content: instruction },
+  ]
   const request = {
     model: CONFIG.upstreamModel,
-    messages: [
-      { role: 'system', content: POLICY_SYSTEM },
-      { role: 'user', content: stable },
-      ...(imageParts.length ? [{
-        role: 'user',
-        content: [
-          { type: 'text', text: `Images attached to the current conversation (${imageParts.length}):` },
-          ...imageParts,
-        ],
-      }] : []),
-      ...conversationChunks.map((content) => ({ role: 'user', content })),
-      { role: 'user', content: promptExtra },
-    ],
+    messages: policyMessages,
     temperature: CONFIG.temperature,
-    max_tokens: CONFIG.maxTokens,
-    reasoning_effort: env.JITRL_POLICY_REASONING_EFFORT || 'none',
+    // Reasoning tokens count toward max_tokens; leave room for the JSON answer.
+    max_tokens: requestedEffort !== 'none' && requestedEffort !== 'off'
+      ? Math.max(CONFIG.maxTokens, Number(env.JITRL_POLICY_REASONING_MAX_TOKENS || 8192))
+      : CONFIG.maxTokens,
+    reasoning_effort: requestedEffort,
     stream: false,
   }
   const data = await upstream(request, CONFIG.policyTimeoutMs)
+  const policyReasoning = extractReasoning(data?.choices?.[0]?.message)
   const raw = String(data?.choices?.[0]?.message?.content ?? '')
   let parsed
   try {
@@ -600,6 +716,7 @@ async function preparePolicy(body) {
   }, state, key, null)
   const chosen = chooseCandidate(weighted.candidates)
   let finalChosen = chosen
+  let answerReasoning = policyReasoning
   let loopInfo = null
   if (loopDetected) {
     loopInfo = {
@@ -607,12 +724,15 @@ async function preparePolicy(body) {
       toolStreak, maxRepeat, limit: CONFIG.maxToolSteps, repeatLimit: CONFIG.loopRepeatLimit, forced: false,
     }
     try {
-      const finalText = await synthesizeFinalAnswer(conversationChunks, { toolStreak, maxRepeat, limit: CONFIG.maxToolSteps })
-      if (finalText) {
+      const final = await synthesizeFinalAnswer(harnessSystem, selection.messages, {
+        toolStreak, maxRepeat, limit: CONFIG.maxToolSteps, effort: requestedEffort,
+      })
+      if (final?.text) {
         finalChosen = {
-          kind: 'text', text: finalText, source: 'loop-breaker', index: 0, confidence: 100,
+          kind: 'text', text: final.text, source: 'loop-breaker', index: 0, confidence: 100,
           z: 0, z_updated: 0, repetitionPenalty: 0, repeatedInConversation: 0,
         }
+        if (final.reasoning) answerReasoning = final.reasoning
         loopInfo.forced = true
       }
     } catch (error) {
@@ -652,6 +772,14 @@ async function preparePolicy(body) {
     chosen: finalChosen, policyChosen: chosen, loopBreaker: loopInfo,
     memory: weighted.summary, repetition, step, taskKey: key, stateText: state,
     usage: data?.usage ?? null, sessionId, tools: tools.map((t) => t.name),
+    reasoningChars: answerReasoning.length,
+    context: {
+      harnessSystemChars: harnessSystem.length,
+      messages: selection.messages.length,
+      omitted: selection.omitted,
+      estimatedTokens: selection.estimatedTokens,
+      toolTextChars: toolText.length,
+    },
   })
 
   return {
@@ -660,6 +788,7 @@ async function preparePolicy(body) {
     usage: data?.usage ?? null,
     conversation,
     images: imageParts,
+    reasoning: answerReasoning,
     meta: { taskKey: key, step, stateText: state, sessionId, memory: weighted.summary, repetition, loopBreaker: loopInfo },
   }
 }
@@ -800,6 +929,9 @@ function writeSseResponse(res, response, requestedModel) {
   const choice = response.choices?.[0] ?? {}
   const message = choice.message ?? {}
   send({ ...base, choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })
+  if (typeof message.reasoning_content === 'string' && message.reasoning_content.length) {
+    send({ ...base, choices: [{ index: 0, delta: { reasoning_content: message.reasoning_content }, finish_reason: null }] })
+  }
   if (Array.isArray(message.tool_calls) && message.tool_calls.length) {
     for (let i = 0; i < message.tool_calls.length; i++) {
       const call = message.tool_calls[i]
@@ -840,29 +972,46 @@ async function forwardUpstreamSse(res, body) {
   try {
     const upstreamBody = { ...body, model: CONFIG.upstreamModel, stream: true }
     delete upstreamBody.stream_options
-    const upstreamRes = await fetch(`${CONFIG.upstreamBase}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${CONFIG.upstreamKey}`,
-      },
-      body: JSON.stringify(upstreamBody),
-      signal: AbortSignal.timeout(CONFIG.timeoutMs),
+    await new Promise((resolve, reject) => {
+      const url = new URL(`${CONFIG.upstreamBase}/chat/completions`)
+      const payload = Buffer.from(JSON.stringify(upstreamBody))
+      const requestFn = url.protocol === 'https:' ? httpsRequest : httpRequest
+      const req = requestFn(url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'content-length': payload.length,
+          authorization: `Bearer ${CONFIG.upstreamKey}`,
+        },
+      }, (upstreamRes) => {
+        if (upstreamRes.statusCode < 200 || upstreamRes.statusCode >= 300) {
+          const chunks = []
+          upstreamRes.on('data', (chunk) => chunks.push(chunk))
+          upstreamRes.on('end', () => reject(new Error(`upstream ${upstreamRes.statusCode}: ${Buffer.concat(chunks).toString('utf8').slice(0, 600)}`)))
+          return
+        }
+        let first = true
+        upstreamRes.on('data', (chunk) => {
+          if (first) {
+            first = false
+            clearInterval(keepalive)
+          }
+          if (!res.writableEnded) res.write(chunk)
+        })
+        upstreamRes.on('end', () => {
+          if (!res.writableEnded) res.end()
+          resolve()
+        })
+        upstreamRes.on('error', reject)
+      })
+      const timer = setTimeout(() => req.destroy(new Error('upstream timeout')), CONFIG.timeoutMs)
+      req.on('close', () => clearTimeout(timer))
+      req.on('error', (error) => {
+        clearTimeout(timer)
+        reject(error)
+      })
+      req.end(payload)
     })
-    if (!upstreamRes.ok) throw new Error(`upstream ${upstreamRes.status}: ${(await upstreamRes.text()).slice(0, 600)}`)
-    const reader = upstreamRes.body?.getReader()
-    if (!reader) throw new Error('upstream response has no body')
-    let first = true
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (first) {
-        first = false
-        clearInterval(keepalive)
-      }
-      res.write(Buffer.from(value))
-    }
-    res.end()
   } finally {
     clearInterval(keepalive)
   }
@@ -994,6 +1143,11 @@ async function handleChat(req, res) {
   }
 
   const message = buildMessage(prepared.chosen)
+  if (prepared.reasoning) {
+    // Reasoning from the policy / loop-breaker model call; DSH renders this as
+    // the thinking block of the assistant's action.
+    message.reasoning_content = prepared.reasoning
+  }
   const response = responseFromMessage(message, requestedModel, prepared.usage)
   if (stream) return writeSseResponse(res, response, requestedModel)
   return writeJsonResponse(res, 200, response)
