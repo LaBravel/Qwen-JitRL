@@ -237,6 +237,11 @@ DSH provider: `strata-qwen4-jitrl`, display name `Qwen4-8G-JitRL`.
   decode/frame-sampling stage that turns video into multiple images. That stage
   is not included in these two scripts.
 
+## Contributing
+
+Issues and pull requests are welcome. By contributing you agree that your
+contributions are licensed under the Apache License 2.0.
+
 ## License
 
 Apache License 2.0 — the same license as the open-source
