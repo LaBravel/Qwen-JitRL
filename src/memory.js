@@ -130,13 +130,16 @@ export async function loadMemory(path, key) {
   try {
     const raw = JSON.parse(await readFile(path, 'utf8'))
     const entries = Array.isArray(raw?.entries) ? raw.entries : []
-    return entries.filter((e) => e?.taskKey === key && e?.action && typeof e?.G === 'number')
+    return entries.filter((e) => e?.taskKey === key && e?.action && typeof e?.G === 'number' && Number.isFinite(e.G))
   } catch {
     return []
   }
 }
 
 export async function reweight(candidates, entries, config, state, key, embedder = null) {
+  if (!Array.isArray(candidates) || candidates.length === 0) {
+    return { candidates: [], summary: { neighbors: 0, added: [], V: 0, maxAbs: 0, similaritySource: 'none', embeddingModel: embedder?.model ?? null } }
+  }
   const topK = Number(config.memoryTopK ?? 8)
   const threshold = Number(config.memoryThreshold ?? 0.1)
   const embeddingThreshold = Number(config.memoryEmbeddingThreshold ?? 0.55)

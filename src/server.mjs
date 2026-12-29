@@ -11,12 +11,12 @@
  */
 import { createServer, request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
-import { readFile, writeFile, mkdir } from 'node:fs/promises'
+import { readFile, writeFile, mkdir, rename, stat, readdir, unlink } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
-import { actionKey, taskKey, stateText, loadMemory, reweight, workspaceDigest } from './memory.js'
+import { actionKey, taskKey, stateText, reweight, workspaceDigest, cwdFromMessages } from './memory.js'
 
 const HOME = homedir()
 const env = process.env
@@ -77,6 +77,11 @@ const CONFIG = {
   evaluatorTemperature: Number(env.JITRL_EVALUATOR_TEMPERATURE || 0),
   evaluatorReasoningEffort: env.JITRL_EVALUATOR_REASONING_EFFORT || 'none',
   maxBodyBytes: Number(env.JITRL_MAX_BODY_BYTES || 64 * 1024 * 1024),
+  autoWorkspaceDigest: env.JITRL_AUTO_WORKSPACE_DIGEST !== '0',
+  workspaceDigestTtlMs: Math.max(0, Number(env.JITRL_WORKSPACE_DIGEST_TTL_MS || 5000)),
+  maxTrajectorySteps: Math.max(20, Number(env.JITRL_MAX_TRAJECTORY_STEPS || 500)),
+  memoryMaxEntries: Math.max(100, Number(env.JITRL_MEMORY_MAX_ENTRIES || 5000)),
+  policyLogRetention: Math.max(20, Number(env.JITRL_POLICY_LOG_RETENTION || 1000)),
   debug: env.JITRL_DEBUG !== '0',
 }
 
@@ -99,9 +104,23 @@ function log(...args) {
   if (CONFIG.debug) console.log(new Date().toISOString(), ...args)
 }
 
+// Atomic replace: write to a unique temp file, then rename over the target.
+// A crash mid-write can never leave a half-written memory/trajectory file.
 async function writeJson(path, value) {
   await mkdir(dirname(path), { recursive: true })
-  await writeFile(path, JSON.stringify(value, null, 2), 'utf8')
+  const data = JSON.stringify(value, null, 2)
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`
+  await writeFile(tmp, data, 'utf8')
+  try {
+    await rename(tmp, path)
+  } catch {
+    // Windows can refuse a replace while another handle reads the file.
+    try {
+      await writeFile(path, data, 'utf8')
+    } finally {
+      await unlink(tmp).catch(() => {})
+    }
+  }
 }
 
 async function readJson(path, fallback) {
@@ -112,11 +131,20 @@ async function readJson(path, fallback) {
   }
 }
 
+// One in-process writer queue for memory.json / trajectories.json. Concurrent
+// requests from different DSH sessions otherwise race on read-modify-write.
+let stateQueue = Promise.resolve()
+function withStateLock(fn) {
+  const run = stateQueue.then(fn, fn)
+  stateQueue = run.then(() => {}, () => {})
+  return run
+}
+
 // ---------- upstream ----------
 // node:http/https instead of fetch: undici's fetch aborts with a 300 s
 // headers timeout, and a 1M-context prefill or a queued Strata request can
 // legitimately take longer than that.
-function upstream(body, timeoutMs) {
+function upstream(body, timeoutMs, signal) {
   if (!CONFIG.upstreamKey) return Promise.reject(new Error('QWEN4_API_KEY / STRATA_QWEN4_API_KEY is empty'))
   return new Promise((resolve, reject) => {
     const url = new URL(`${CONFIG.upstreamBase}/chat/completions`)
@@ -147,9 +175,18 @@ function upstream(body, timeoutMs) {
       res.on('error', reject)
     })
     const timer = setTimeout(() => req.destroy(new Error('upstream timeout')), timeoutMs || CONFIG.timeoutMs)
-    req.on('close', () => clearTimeout(timer))
-    req.on('error', (error) => {
+    const onAbort = () => req.destroy(new Error('request aborted'))
+    if (signal) {
+      if (signal.aborted) onAbort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+    }
+    const cleanup = () => {
       clearTimeout(timer)
+      if (signal) signal.removeEventListener('abort', onAbort)
+    }
+    req.on('close', cleanup)
+    req.on('error', (error) => {
+      cleanup()
       reject(error)
     })
     req.end(payload)
@@ -273,17 +310,11 @@ function serializeConversationChunks(messages, limit = 30000) {
 
 // Rough token estimate: CJK characters count as ~1 token, everything else as
 // ~4 characters per token. Good enough to stay under the 1M window.
+const CJK_RE = /[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef\u3000-\u303f]/g
 function estimateTokens(text) {
-  let cjk = 0
-  let other = 0
-  for (const ch of String(text ?? '')) {
-    const cp = ch.codePointAt(0)
-    const isCjk = (cp >= 0x2e80 && cp <= 0x9fff) || (cp >= 0xac00 && cp <= 0xd7af) ||
-      (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xff00 && cp <= 0xffef) || (cp >= 0x3000 && cp <= 0x303f)
-    if (isCjk) cjk++
-    else other++
-  }
-  return cjk + Math.ceil(other / 4)
+  const s = String(text ?? '')
+  const cjk = (s.match(CJK_RE) || []).length
+  return cjk + Math.ceil((s.length - cjk) / 4)
 }
 
 function estimateMessageTokens(message) {
@@ -533,17 +564,74 @@ function describeRepeatedAction(key, action, count) {
 let trajectories = await readJson(CONFIG.trajectoryPath, { version: 1, sessions: {} })
 if (!trajectories.sessions || typeof trajectories.sessions !== 'object') trajectories = { version: 1, sessions: {} }
 
-async function persistTrajectories() {
-  await writeJson(CONFIG.trajectoryPath, trajectories)
+// Parsed memory is cached and keyed by taskKey on read. The file is re-read
+// only when its mtime changes (external edit or our own append), so the hot
+// path does not parse the whole memory.json on every request.
+let memoryCache = { entries: null, mtimeMs: -1 }
+async function loadMemoryEntries(key) {
+  let mtimeMs = 0
+  try {
+    mtimeMs = (await stat(CONFIG.memoryPath)).mtimeMs
+  } catch {
+    mtimeMs = 0
+  }
+  if (!Array.isArray(memoryCache.entries) || mtimeMs !== memoryCache.mtimeMs) {
+    const memory = await readJson(CONFIG.memoryPath, { entries: [] })
+    memoryCache = { entries: Array.isArray(memory.entries) ? memory.entries : [], mtimeMs }
+  }
+  return memoryCache.entries.filter((e) => e?.taskKey === key && e?.action && typeof e?.G === 'number' && Number.isFinite(e.G))
 }
 
-async function appendMemory(entries) {
+async function persistTrajectories() {
+  await withStateLock(() => writeJson(CONFIG.trajectoryPath, trajectories))
+}
+
+async function appendMemoryEntriesUnlocked(entries) {
   const memory = await readJson(CONFIG.memoryPath, { version: 1, entries: [] })
   memory.version = 1
   memory.entries = Array.isArray(memory.entries) ? memory.entries : []
   memory.entries.push(...entries)
+  if (memory.entries.length > CONFIG.memoryMaxEntries) {
+    memory.entries = memory.entries.slice(memory.entries.length - CONFIG.memoryMaxEntries)
+  }
   await writeJson(CONFIG.memoryPath, memory)
+  memoryCache.entries = null
   return memory.entries.length
+}
+
+async function appendMemory(entries) {
+  return withStateLock(() => appendMemoryEntriesUnlocked(entries))
+}
+
+// Append the reward-labelled steps and, only when the session did not gain new
+// steps while the judge was running, drop its pending trajectory. Memory and
+// trajectory are committed together under the state lock.
+async function commitTrajectoryReward(sessionId, entries, evaluatedStepCount) {
+  return withStateLock(async () => {
+    const count = await appendMemoryEntriesUnlocked(entries)
+    const session = trajectories.sessions[sessionId]
+    if (session && Array.isArray(session.steps) && session.steps.length === evaluatedStepCount) {
+      delete trajectories.sessions[sessionId]
+    }
+    await writeJson(CONFIG.trajectoryPath, trajectories)
+    return count
+  })
+}
+
+function entryHasWorkspace(entry) {
+  const m = /(?:^|; )ws=([^;]+)/.exec(entry?.stateText ?? '')
+  return Boolean(m && m[1] && m[1] !== 'none')
+}
+
+const workspaceDigestCache = new Map()
+async function cachedWorkspaceDigest(internal) {
+  const root = cwdFromMessages(internal)
+  const now = Date.now()
+  const hit = workspaceDigestCache.get(root)
+  if (hit && now - hit.at < CONFIG.workspaceDigestTtlMs) return hit.hash
+  const hash = await workspaceDigest(internal)
+  workspaceDigestCache.set(root, { hash, at: now })
+  return hash
 }
 
 function latestTrajectory(taskKeyValue, sessionId) {
@@ -579,9 +667,41 @@ Do not put markdown fences around the JSON.`
 
 const FINALIZE_SYSTEM = `You are the final-answer writer for an autonomous coding agent. The agent has spent too many tool calls without answering the user. Using only facts already established in the conversation, write the final response to the user now. Do not call tools and do not propose more investigation. Be concise and truthful: list what was verified and what could not be verified.`
 
+// Policy logs are diagnostic artifacts; cap the directory so a long-running
+// session cannot fill the disk. Pruning runs off the request path.
+let policyLogWrites = 0
+let policyLogPruneScheduled = false
+function schedulePolicyLogPrune() {
+  if (policyLogPruneScheduled) return
+  policyLogPruneScheduled = true
+  const timer = setTimeout(async () => {
+    policyLogPruneScheduled = false
+    policyLogWrites += 1
+    if (policyLogWrites % 20 !== 0) return
+    try {
+      const names = (await readdir(CONFIG.policyLogDir)).filter((n) => n.endsWith('.json'))
+      if (names.length <= CONFIG.policyLogRetention) return
+      const stats = []
+      for (const name of names) {
+        try {
+          stats.push({ name, mtime: (await stat(join(CONFIG.policyLogDir, name))).mtimeMs })
+        } catch { /* file vanished */ }
+      }
+      stats.sort((a, b) => a.mtime - b.mtime)
+      const remove = stats.length - CONFIG.policyLogRetention
+      for (let i = 0; i < remove; i++) {
+        await unlink(join(CONFIG.policyLogDir, stats[i].name)).catch(() => {})
+      }
+    } catch (error) {
+      log('policy log prune failed:', String(error))
+    }
+  }, 500)
+  timer.unref?.()
+}
+
 // Loop breaker: stop the tool loop and force a real final answer instead of
 // another tool call (or another "I will search ..." narration).
-async function synthesizeFinalAnswer(harnessSystem, conversationMessages, info) {
+async function synthesizeFinalAnswer(harnessSystem, conversationMessages, info, signal) {
   const reasoningEffort = info.effort && info.effort !== 'none'
     ? info.effort
     : (env.JITRL_FINALIZE_REASONING_EFFORT || 'none')
@@ -601,14 +721,14 @@ async function synthesizeFinalAnswer(harnessSystem, conversationMessages, info) 
     reasoning_effort: reasoningEffort,
     stream: false,
   }
-  const data = await upstream(request, CONFIG.policyTimeoutMs)
+  const data = await upstream(request, CONFIG.policyTimeoutMs, signal)
   const message = data?.choices?.[0]?.message ?? {}
   const text = String(message.content ?? '').trim()
   if (!text) throw new Error('loop breaker produced an empty final answer')
   return { text, reasoning: extractReasoning(message) }
 }
 
-async function preparePolicy(body) {
+async function preparePolicy(body, signal) {
   const tools = normalizeTools(body.tools)
   const messages = Array.isArray(body.messages) ? body.messages : []
   const requestedEffort = resolveReasoningEffort(body)
@@ -640,9 +760,6 @@ async function preparePolicy(body) {
     .filter((t) => t.trim())
     .join('\n\n')
   const selection = selectConversationMessages(messages, CONFIG.policyContextTokens)
-  // Compact text view for the evaluator and logs; the policy call itself gets
-  // the native messages.
-  const conversation = serializeConversationChunks(messages, 30000).join('\n\n')
   const toolText = serializeTools(tools)
   const imageParts = collectImageParts(messages)
   const policySystem = `${harnessSystem ? `${harnessSystem}\n\n---\n\n` : ''}${POLICY_SYSTEM}`
@@ -671,7 +788,7 @@ async function preparePolicy(body) {
     reasoning_effort: requestedEffort,
     stream: false,
   }
-  const data = await upstream(request, CONFIG.policyTimeoutMs)
+  const data = await upstream(request, CONFIG.policyTimeoutMs, signal)
   const policyReasoning = extractReasoning(data?.choices?.[0]?.message)
   const raw = String(data?.choices?.[0]?.message?.content ?? '')
   let parsed
@@ -695,17 +812,21 @@ async function preparePolicy(body) {
 
   const key = String(body.task_key || body.taskKey || taskKey(internal))
   const step = messages.filter((m) => m?.role === 'assistant').length + 1
+  const entries = await loadMemoryEntries(key)
   let ws = String(body.workspace_digest || env.JITRL_WORKSPACE_DIGEST || 'none')
-  const hasCwd = messages.some((m) => /Current working directory:\s*"/.test(textOfContent(m?.content)))
-  if (ws === 'none' && env.JITRL_AUTO_WORKSPACE_DIGEST !== '0' && hasCwd) {
-    try {
-      ws = await workspaceDigest(internal)
-    } catch {
-      ws = 'none'
+  // The digest only matters when this task already has workspace-scoped memory
+  // entries; computing it otherwise is pure file-hashing overhead on every call.
+  if (ws === 'none' && CONFIG.autoWorkspaceDigest && entries.some(entryHasWorkspace)) {
+    const hasCwd = messages.some((m) => /Current working directory:\s*"/.test(textOfContent(m?.content)))
+    if (hasCwd) {
+      try {
+        ws = await cachedWorkspaceDigest(internal)
+      } catch {
+        ws = 'none'
+      }
     }
   }
   const state = stateText(key, step, internal, ws)
-  const entries = await loadMemory(CONFIG.memoryPath, key)
   const weighted = await reweight(valid, entries, {
     ...REWEIGHT_CONFIG,
     memoryGamma: CONFIG.memoryGamma,
@@ -723,21 +844,25 @@ async function preparePolicy(body) {
       reason: toolStreak >= CONFIG.maxToolSteps ? 'tool-budget' : 'repeat-limit',
       toolStreak, maxRepeat, limit: CONFIG.maxToolSteps, repeatLimit: CONFIG.loopRepeatLimit, forced: false,
     }
-    try {
-      const final = await synthesizeFinalAnswer(harnessSystem, selection.messages, {
-        toolStreak, maxRepeat, limit: CONFIG.maxToolSteps, effort: requestedEffort,
-      })
-      if (final?.text) {
-        finalChosen = {
-          kind: 'text', text: final.text, source: 'loop-breaker', index: 0, confidence: 100,
-          z: 0, z_updated: 0, repetitionPenalty: 0, repeatedInConversation: 0,
+    // If the policy already chose a text answer, use it: it already ends the
+    // turn, so no extra final-answer generation is needed.
+    if (chosen.kind === 'tool') {
+      try {
+        const final = await synthesizeFinalAnswer(harnessSystem, selection.messages, {
+          toolStreak, maxRepeat, limit: CONFIG.maxToolSteps, effort: requestedEffort,
+        }, signal)
+        if (final?.text) {
+          finalChosen = {
+            kind: 'text', text: final.text, source: 'loop-breaker', index: 0, confidence: 100,
+            z: 0, z_updated: 0, repetitionPenalty: 0, repeatedInConversation: 0,
+          }
+          if (final.reasoning) answerReasoning = final.reasoning
+          loopInfo.forced = true
         }
-        if (final.reasoning) answerReasoning = final.reasoning
-        loopInfo.forced = true
+      } catch (error) {
+        loopInfo.error = String(error)
+        log('loop breaker finalize failed:', String(error))
       }
-    } catch (error) {
-      loopInfo.error = String(error)
-      log('loop breaker finalize failed:', String(error))
     }
   }
   const repetition = {
@@ -763,24 +888,42 @@ async function preparePolicy(body) {
   const session = trajectories.sessions[sessionId] ?? { taskKey: key, steps: [] }
   session.taskKey = key
   session.steps.push({ step, stateText: state, action, createdAt: Date.now() })
+  if (session.steps.length > CONFIG.maxTrajectorySteps) {
+    session.steps.splice(0, session.steps.length - CONFIG.maxTrajectorySteps)
+  }
   session.updatedAt = Date.now()
   trajectories.sessions[sessionId] = session
-  await persistTrajectories()
+  try {
+    await persistTrajectories()
+  } catch (error) {
+    log('trajectory persist failed:', String(error))
+  }
 
-  await writeJson(join(CONFIG.policyLogDir, `policy-${Date.now()}-${randomUUID()}.json`), {
-    at: new Date().toISOString(), prompt, raw, parsed, candidates: weighted.candidates,
-    chosen: finalChosen, policyChosen: chosen, loopBreaker: loopInfo,
-    memory: weighted.summary, repetition, step, taskKey: key, stateText: state,
-    usage: data?.usage ?? null, sessionId, tools: tools.map((t) => t.name),
-    reasoningChars: answerReasoning.length,
-    context: {
-      harnessSystemChars: harnessSystem.length,
-      messages: selection.messages.length,
-      omitted: selection.omitted,
-      estimatedTokens: selection.estimatedTokens,
-      toolTextChars: toolText.length,
-    },
-  })
+  try {
+    await writeJson(join(CONFIG.policyLogDir, `policy-${Date.now()}-${randomUUID()}.json`), {
+      at: new Date().toISOString(), prompt, raw, parsed, candidates: weighted.candidates,
+      chosen: finalChosen, policyChosen: chosen, loopBreaker: loopInfo,
+      memory: weighted.summary, repetition, step, taskKey: key, stateText: state,
+      usage: data?.usage ?? null, sessionId, tools: tools.map((t) => t.name),
+      reasoningChars: answerReasoning.length,
+      context: {
+        harnessSystemChars: harnessSystem.length,
+        messages: selection.messages.length,
+        omitted: selection.omitted,
+        estimatedTokens: selection.estimatedTokens,
+        toolTextChars: toolText.length,
+      },
+    })
+    schedulePolicyLogPrune()
+  } catch (error) {
+    log('policy log write failed:', String(error))
+  }
+
+  // The evaluator view is only needed for a final text answer; building it on
+  // every tool step is wasted work on large conversations.
+  const conversation = (CONFIG.autoEvaluate === 'llm' && finalChosen.kind === 'text')
+    ? serializeConversationChunks(messages, 30000).join('\n\n')
+    : ''
 
   return {
     data,
@@ -803,7 +946,10 @@ async function autoEvaluateMemory(prepared) {
   const sessionId = prepared.meta.sessionId
   const session = trajectories.sessions[sessionId]
   if (!session || !Array.isArray(session.steps) || session.steps.length === 0) return null
-
+  // Snapshot: the session may gain steps while the judge is running, and we
+  // only reward the steps that produced this final answer.
+  const sessionTaskKey = session.taskKey
+  const evaluatedSteps = session.steps.slice()
   const finalText = String(prepared.chosen.text ?? '')
   const evaluatorPrompt = `CONVERSATION\n${prepared.conversation}\n\nFINAL ANSWER\n${truncate(finalText, 4000)}\n\nDid the agent solve the task? Return JSON only with success, score in [0,1], and a short reason.`
   const evaluatorImages = Array.isArray(prepared.images) ? prepared.images : []
@@ -847,10 +993,10 @@ async function autoEvaluateMemory(prepared) {
   const score = Number.isFinite(rawScore) ? Math.max(0, Math.min(1, rawScore)) : (success ? 1 : 0)
   const reason = String(parsed?.reason ?? '').slice(0, 2000)
   const reward = success ? 1 : -1
-  const steps = session.steps
+  const steps = evaluatedSteps
   const n = steps.length
   const entries = steps.map((s, i) => ({
-    taskKey: session.taskKey,
+    taskKey: sessionTaskKey,
     stateText: s.stateText,
     action: s.action,
     G: reward * (CONFIG.memoryGamma ** (n - 1 - i)),
@@ -858,11 +1004,9 @@ async function autoEvaluateMemory(prepared) {
     step: s.step,
     evaluator: { type: 'llm-judge', model: CONFIG.upstreamModel, success, score, reason },
   }))
-  const count = await appendMemory(entries)
-  delete trajectories.sessions[sessionId]
-  await persistTrajectories()
+  const count = await commitTrajectoryReward(sessionId, entries, steps.length)
   await writeJson(join(CONFIG.policyLogDir, `evaluator-${Date.now()}-${randomUUID()}.json`), {
-    at: new Date().toISOString(), taskKey: session.taskKey, sessionId, finalText,
+    at: new Date().toISOString(), taskKey: sessionTaskKey, sessionId, finalText,
     prompt: evaluatorPrompt, raw: data?.choices?.[0]?.message?.content ?? null, parsed,
     success, score, reason, entries: entries.length, totalMemoryEntries: count,
     usage: data?.usage ?? null,
@@ -925,7 +1069,10 @@ function writeSseResponse(res, response, requestedModel) {
     created: response.created,
     model: requestedModel,
   }
-  const send = (payload) => res.write(`data: ${JSON.stringify(payload)}\n\n`)
+  const send = (payload) => {
+    if (res.writableEnded || res.destroyed) return
+    res.write(`data: ${JSON.stringify(payload)}\n\n`)
+  }
   const choice = response.choices?.[0] ?? {}
   const message = choice.message ?? {}
   send({ ...base, choices: [{ index: 0, delta: { role: 'assistant' }, finish_reason: null }] })
@@ -958,15 +1105,17 @@ function writeSseResponse(res, response, requestedModel) {
     send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: choice.finish_reason ?? 'stop' }] })
   }
   if (response.usage) send({ ...base, choices: [], usage: response.usage })
-  res.write('data: [DONE]\n\n')
-  res.end()
+  if (!res.writableEnded && !res.destroyed) {
+    res.write('data: [DONE]\n\n')
+    res.end()
+  }
 }
 
-async function forwardUpstreamSse(res, body) {
+async function forwardUpstreamSse(res, body, signal) {
   if (!CONFIG.upstreamKey) throw new Error('QWEN4_API_KEY / STRATA_QWEN4_API_KEY is empty')
   startSse(res)
   const keepalive = setInterval(() => {
-    if (!res.writableEnded) res.write(': keepalive\n\n')
+    if (!res.writableEnded && !res.destroyed) res.write(': keepalive\n\n')
   }, 3000)
   keepalive.unref?.()
   try {
@@ -988,6 +1137,7 @@ async function forwardUpstreamSse(res, body) {
           const chunks = []
           upstreamRes.on('data', (chunk) => chunks.push(chunk))
           upstreamRes.on('end', () => reject(new Error(`upstream ${upstreamRes.statusCode}: ${Buffer.concat(chunks).toString('utf8').slice(0, 600)}`)))
+          upstreamRes.on('error', reject)
           return
         }
         let first = true
@@ -996,18 +1146,27 @@ async function forwardUpstreamSse(res, body) {
             first = false
             clearInterval(keepalive)
           }
-          if (!res.writableEnded) res.write(chunk)
+          if (!res.writableEnded && !res.destroyed) res.write(chunk)
         })
         upstreamRes.on('end', () => {
-          if (!res.writableEnded) res.end()
+          if (!res.writableEnded && !res.destroyed) res.end()
           resolve()
         })
         upstreamRes.on('error', reject)
       })
       const timer = setTimeout(() => req.destroy(new Error('upstream timeout')), CONFIG.timeoutMs)
-      req.on('close', () => clearTimeout(timer))
-      req.on('error', (error) => {
+      const onAbort = () => req.destroy(new Error('request aborted'))
+      if (signal) {
+        if (signal.aborted) onAbort()
+        else signal.addEventListener('abort', onAbort, { once: true })
+      }
+      const cleanup = () => {
         clearTimeout(timer)
+        if (signal) signal.removeEventListener('abort', onAbort)
+      }
+      req.on('close', cleanup)
+      req.on('error', (error) => {
+        cleanup()
         reject(error)
       })
       req.end(payload)
@@ -1069,11 +1228,17 @@ function isLargeArtifactRequest(messages) {
 
 async function handleChat(req, res) {
   if (!authorized(req)) return error(res, 401, 'invalid API key', 'authentication_error')
-  const body = await readBody(req)
+  let body
+  try {
+    body = await readBody(req)
+  } catch (readError) {
+    const message = String(readError?.message || readError)
+    return error(res, /too large/i.test(message) ? 413 : 400, message)
+  }
   if (!body.session_id && req.headers['x-jitrl-session']) body.session_id = String(req.headers['x-jitrl-session'])
   if (!body.workspace_digest && req.headers['x-jitrl-workspace-digest']) body.workspace_digest = String(req.headers['x-jitrl-workspace-digest'])
   if (!body.task_key && req.headers['x-jitrl-task-key']) body.task_key = String(req.headers['x-jitrl-task-key'])
-  if (!Array.isArray(body.messages)) return error(res, 400, 'messages must be an array')
+  if (!Array.isArray(body.messages) || body.messages.length === 0) return error(res, 400, 'messages must be a non-empty array')
   const requestedModel = String(body.model || CONFIG.proxyModel)
   const stream = body.stream === true
   const tools = normalizeTools(body.tools)
@@ -1082,15 +1247,23 @@ async function handleChat(req, res) {
   const usePolicy = CONFIG.mode === 'policy' && tools.length > 0 && body.tool_choice !== 'none' && !directArtifact && !directAlias
   if ((directArtifact || directAlias) && CONFIG.mode === 'policy') log('policy bypass:', directAlias ? 'direct model' : 'large artifact request')
 
+  // A client that disconnects (DSH stop button, closed window, timeout) must
+  // also cancel the long upstream generation instead of leaving Strata busy.
+  const controller = new AbortController()
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort()
+  })
+  const signal = controller.signal
+
   if (!usePolicy) {
-    if (stream) return await forwardUpstreamSse(res, body)
+    if (stream) return await forwardUpstreamSse(res, body, signal)
     const upstreamBody = {
       ...body,
       model: CONFIG.upstreamModel,
       stream: false,
     }
     delete upstreamBody.stream_options
-    const data = await upstream(upstreamBody, CONFIG.timeoutMs)
+    const data = await upstream(upstreamBody, CONFIG.timeoutMs, signal)
     const model = requestedModel
     data.model = model
     return writeJsonResponse(res, 200, data)
@@ -1101,36 +1274,49 @@ async function handleChat(req, res) {
   if (stream) {
     startSse(res)
     keepalive = setInterval(() => {
-      if (!res.writableEnded) res.write(': keepalive\n\n')
+      if (!res.writableEnded && !res.destroyed) res.write(': keepalive\n\n')
     }, 3000)
     keepalive.unref?.()
   }
   try {
-    prepared = await preparePolicy(body)
+    prepared = await preparePolicy(body, signal)
   } catch (policyError) {
     if (keepalive) clearInterval(keepalive)
+    if (signal.aborted) {
+      if (!res.writableEnded) res.end()
+      return
+    }
     log('policy fallback:', String(policyError))
     if (stream) {
       try {
-        return await forwardUpstreamSse(res, body)
+        return await forwardUpstreamSse(res, body, signal)
       } catch (errorUpstream) {
         const message = `policy and direct calls failed: ${String(policyError)} / ${String(errorUpstream)}`
         if (!res.headersSent) return error(res, 502, message, 'upstream_error')
-        res.write(`data: ${JSON.stringify({ error: { message, type: 'upstream_error' } })}\n\n`)
-        res.write('data: [DONE]\n\n')
-        return res.end()
+        if (!res.writableEnded) {
+          res.write(`data: ${JSON.stringify({ error: { message, type: 'upstream_error' } })}\n\n`)
+          res.write('data: [DONE]\n\n')
+          res.end()
+        }
+        return
       }
     }
     const upstreamBody = { ...body, model: CONFIG.upstreamModel, stream: false }
     delete upstreamBody.stream_options
     let data
     try {
-      data = await upstream(upstreamBody, CONFIG.timeoutMs)
+      data = await upstream(upstreamBody, CONFIG.timeoutMs, signal)
     } catch (errorUpstream) {
+      if (signal.aborted) return
       return error(res, 502, `policy and direct calls failed: ${String(policyError)} / ${String(errorUpstream)}`, 'upstream_error')
     }
     data.model = requestedModel
     return writeJsonResponse(res, 200, data)
+  }
+  if (signal.aborted) {
+    if (keepalive) clearInterval(keepalive)
+    if (!res.writableEnded) res.end()
+    return
   }
 
   if (keepalive) clearInterval(keepalive)
@@ -1155,7 +1341,13 @@ async function handleChat(req, res) {
 
 async function handleFeedback(req, res) {
   if (!authorized(req)) return error(res, 401, 'invalid API key', 'authentication_error')
-  const body = await readBody(req)
+  let body
+  try {
+    body = await readBody(req)
+  } catch (readError) {
+    const message = String(readError?.message || readError)
+    return error(res, /too large/i.test(message) ? 413 : 400, message)
+  }
   const success = body.success === true
   const score = body.score == null ? (success ? 1 : 0) : Number(body.score)
   const reason = String(body.reason ?? '')
@@ -1163,7 +1355,7 @@ async function handleFeedback(req, res) {
   const key = String(body.taskKey || body.task_key || '')
   const found = latestTrajectory(key, sessionId)
   if (!found) return error(res, 404, 'no pending trajectory for this session/task')
-  const steps = Array.isArray(found.steps) ? found.steps : []
+  const steps = Array.isArray(found.steps) ? found.steps.slice() : []
   if (!steps.length) return error(res, 404, 'trajectory has no steps')
   const n = steps.length
   const reward = success ? 1 : -1
@@ -1176,9 +1368,7 @@ async function handleFeedback(req, res) {
     step: s.step,
     evaluator: { type: 'api-feedback', success, score, reason },
   }))
-  const count = await appendMemory(entries)
-  delete trajectories.sessions[found.sessionId]
-  await persistTrajectories()
+  const count = await commitTrajectoryReward(found.sessionId, entries, steps.length)
   return writeJsonResponse(res, 200, {
     ok: true,
     sessionId: found.sessionId,
@@ -1203,25 +1393,45 @@ async function handleStatus(req, res) {
     memoryEntries: Array.isArray(memory.entries) ? memory.entries.length : 0,
     pendingSessions: Object.keys(trajectories.sessions).length,
     policyLogDir: CONFIG.policyLogDir,
+    uptimeSec: Math.round((Date.now() - metrics.startedAt) / 1000),
+    requests: metrics.requests,
+    errors: metrics.errors,
+    activeRequests: metrics.active,
   })
 }
 
 async function handleMemory(req, res) {
   if (req.method === 'DELETE') {
-    await writeJson(CONFIG.memoryPath, { version: 1, entries: [] })
-    await writeJson(CONFIG.trajectoryPath, { version: 1, sessions: {} })
-    trajectories = { version: 1, sessions: {} }
+    await withStateLock(async () => {
+      await writeJson(CONFIG.memoryPath, { version: 1, entries: [] })
+      await writeJson(CONFIG.trajectoryPath, { version: 1, sessions: {} })
+      trajectories = { version: 1, sessions: {} }
+      memoryCache = { entries: [], mtimeMs: -1 }
+    })
     return writeJsonResponse(res, 200, { ok: true, cleared: true })
   }
   const memory = await readJson(CONFIG.memoryPath, { version: 1, entries: [] })
   return writeJsonResponse(res, 200, memory)
 }
 
+const metrics = { startedAt: Date.now(), requests: 0, errors: 0, active: 0 }
+
 const server = createServer(async (req, res) => {
+  metrics.requests += 1
+  metrics.active += 1
+  res.on('close', () => { metrics.active = Math.max(0, metrics.active - 1) })
   try {
     const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`)
     if (req.method === 'GET' && url.pathname === '/health') {
-      return writeJsonResponse(res, 200, { ok: true, mode: CONFIG.mode, model: CONFIG.proxyModel })
+      return writeJsonResponse(res, 200, {
+        ok: true,
+        mode: CONFIG.mode,
+        model: CONFIG.proxyModel,
+        uptimeSec: Math.round((Date.now() - metrics.startedAt) / 1000),
+        activeRequests: metrics.active,
+        requests: metrics.requests,
+        errors: metrics.errors,
+      })
     }
     if (req.method === 'GET' && url.pathname === '/jitrl/status') {
       if (!authorized(req)) return error(res, 401, 'invalid API key', 'authentication_error')
@@ -1250,10 +1460,16 @@ const server = createServer(async (req, res) => {
     }
     return error(res, 404, 'not found')
   } catch (err) {
+    metrics.errors += 1
     log('request error:', err?.stack || String(err))
     if (!res.headersSent) return error(res, 500, String(err?.message || err), 'server_error')
     try { res.end() } catch { /* ignore */ }
   }
+})
+
+process.on('unhandledRejection', (reason) => {
+  metrics.errors += 1
+  log('unhandled rejection:', reason?.stack || String(reason))
 })
 
 server.listen(CONFIG.port, CONFIG.host, () => {

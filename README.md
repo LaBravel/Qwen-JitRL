@@ -270,6 +270,35 @@ Other knobs: `JITRL_POLICY_CONTEXT_TOKENS` (default 800000),
 `JITRL_FINALIZE_MAX_TOKENS` (default 4096),
 `JITRL_POLICY_REASONING_MAX_TOKENS` (default 8192).
 
+## State, concurrency and reliability
+
+- `memory.json` and `trajectories.json` are written atomically (temp file +
+  rename) under one in-process writer lock, so concurrent DSH sessions and the
+  background evaluator cannot lose each other's updates or leave half-written
+  JSON.
+- Memory is cached per process and re-read only when its mtime changes; only
+  the entries for the current taskKey are handed to reweighting.
+- Trajectories are capped at `JITRL_MAX_TRAJECTORY_STEPS` (default 500) steps
+  per session; memory is capped at `JITRL_MEMORY_MAX_ENTRIES` (default 5000).
+- Client disconnects propagate as an AbortSignal to the upstream Strata
+  request, so stopping a DSH turn does not keep the model busy.
+- Upstream calls use `node:http(s)` with configurable timeouts
+  (`JITRL_TIMEOUT_MS`, `JITRL_POLICY_TIMEOUT_MS`, default 30 min) and cancel on
+  abort. No undici 300 s headers timeout.
+- Workspace digests are computed only for tasks that have workspace-scoped
+  memory entries, and cached for `JITRL_WORKSPACE_DIGEST_TTL_MS` (default
+  5000 ms).
+- The evaluator conversation view is built only when a final text answer is
+  actually produced.
+- Policy logs are pruned to the newest `JITRL_POLICY_LOG_RETENTION` (default
+  1000) files off the request path.
+- Loop breaker: when the policy already chose a text answer, that answer is
+  used as-is; the dedicated final-answer call only runs when the policy wanted
+  another tool call.
+- `GET /health` (no auth) reports uptime, active requests and counters.
+  `GET /jitrl/status`, `GET/DELETE /jitrl/memory`, `POST /jitrl/feedback`
+  require the API key.
+
 ## Harness interface
 
 `start.ps1` prints:
