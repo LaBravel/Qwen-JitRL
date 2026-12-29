@@ -214,19 +214,17 @@ JitRL reweighting step, so the candidate remains available to the evolver:
   before falling back to the direct model
 
 The policy head receives the harness request in **native form**: the DSH
-system prompt (skills, AGENTS rules, workspace instructions), the full
-conversation messages with their original roles and tool results, and the full
-tool definitions. Nothing is summarized away to a small custom prompt.
+system prompt (skills, AGENTS rules, workspace instructions), the conversation
+messages with their original roles and tool results, and the full tool
+definitions. Nothing is summarized away to a small custom prompt.
 
-The **total** policy prompt is capped by `JITRL_POLICY_PROMPT_TOKENS` (default
-64000 estimated tokens). The system prompt and tool definitions are always
-kept; the remaining budget goes to the newest conversation messages plus the
-first user request (older middle messages are dropped). On this 8GB/SSD
-machine the Strata conversation cache held about 69k tokens in practice, and a
-~100k-token prompt that missed the cache took 600 s to prefill, so keeping the
-whole prompt cacheable is what makes each step fast. `JITRL_POLICY_CONTEXT_TOKENS`
-(default 800000) is the absolute ceiling for the conversation part and only
-matters when the prompt budget is raised.
+The conversation prefix is kept **stable** as the turn grows: every prompt
+extends the previous one, which is what allows Strata's conversation cache to
+reuse the KV of earlier tokens. A sliding window would change the prefix every
+step and force a full cold prefill (minutes on this 8GB/SSD box). Only when the
+absolute budget (`JITRL_POLICY_CONTEXT_TOKENS`, default 800000 estimated
+tokens) is exceeded does the API keep the newest messages plus the first user
+request and drop the oldest middle messages.
 
 ## Thinking / reasoning
 
