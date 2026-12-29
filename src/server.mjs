@@ -62,6 +62,11 @@ const CONFIG = {
   // messages, system prompt and tools) up to the model's 1M window. DSH itself
   // compacts at 80% of contextWindow, so this budget is only a safety fallback.
   policyContextTokens: Math.max(8000, Number(env.JITRL_POLICY_CONTEXT_TOKENS || 800000)),
+  // Total policy prompt budget. On this 8GB/SSD box a 100k-token prefill takes
+  // minutes when the conversation cache cannot hold it (the cache held ~69k
+  // tokens in practice), so the conversation window is sized so the whole
+  // prompt stays cacheable. System prompt and tool definitions are always kept.
+  policyPromptTokens: Math.max(16000, Number(env.JITRL_POLICY_PROMPT_TOKENS || 64000)),
   // Loop breaker: stop investigating and write the final answer after this many
   // tool calls without an assistant text, or after one action repeats this often.
   maxToolSteps: Math.max(1, Number(env.JITRL_MAX_TOOL_STEPS || 40)),
@@ -761,15 +766,23 @@ async function preparePolicy(body, signal) {
     .map((m) => textOfContent(m?.content))
     .filter((t) => t.trim())
     .join('\n\n')
-  const selection = selectConversationMessages(messages, CONFIG.policyContextTokens)
   const toolText = serializeTools(tools)
   const imageParts = collectImageParts(messages)
   const policySystem = `${harnessSystem ? `${harnessSystem}\n\n---\n\n` : ''}${POLICY_SYSTEM}`
-  const instruction = [
+  const instructionHead = [
     `AVAILABLE TOOLS\n${toolText}`,
     guardText,
     progressText,
-    `CONTEXT: ${selection.messages.length} conversation message(s) attached, ${selection.omitted} older message(s) omitted (budget ${CONFIG.policyContextTokens} estimated tokens).`,
+  ].filter(Boolean).join('\n\n')
+  const fixedTokens = estimateTokens(policySystem) + estimateTokens(instructionHead) + 512
+  const conversationBudget = Math.max(4000, Math.min(
+    CONFIG.policyContextTokens,
+    CONFIG.policyPromptTokens - fixedTokens,
+  ))
+  const selection = selectConversationMessages(messages, conversationBudget)
+  const instruction = [
+    instructionHead,
+    `CONTEXT: ${selection.messages.length} conversation message(s) attached, ${selection.omitted} older message(s) omitted (policy window ${conversationBudget} estimated tokens, prompt budget ${CONFIG.policyPromptTokens}).`,
     `Decide the next action for the conversation above. Existing tool results and the user's request are authoritative. If the task is complete, include a text candidate. Return exactly ${CONFIG.policyCandidates} candidates and best_action as compact JSON only.`,
   ].filter(Boolean).join('\n\n')
   // Log a small summary instead of the (potentially ~1M token) full prompt.
@@ -912,6 +925,9 @@ async function preparePolicy(body, signal) {
         messages: selection.messages.length,
         omitted: selection.omitted,
         estimatedTokens: selection.estimatedTokens,
+        conversationBudgetTokens: conversationBudget,
+        promptBudgetTokens: CONFIG.policyPromptTokens,
+        estimatedPromptTokens: fixedTokens + selection.estimatedTokens,
         toolTextChars: toolText.length,
       },
     })

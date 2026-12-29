@@ -216,11 +216,17 @@ JitRL reweighting step, so the candidate remains available to the evolver:
 The policy head receives the harness request in **native form**: the DSH
 system prompt (skills, AGENTS rules, workspace instructions), the full
 conversation messages with their original roles and tool results, and the full
-tool definitions. Nothing is summarized away to a small custom prompt; the
-budget is 800000 estimated tokens (`JITRL_POLICY_CONTEXT_TOKENS`), and DSH
-itself compacts the surface at 80% of the 1M window. Only if the estimated
-total exceeds that budget does the API keep the newest messages plus the first
-user request and drop the oldest middle messages.
+tool definitions. Nothing is summarized away to a small custom prompt.
+
+The **total** policy prompt is capped by `JITRL_POLICY_PROMPT_TOKENS` (default
+64000 estimated tokens). The system prompt and tool definitions are always
+kept; the remaining budget goes to the newest conversation messages plus the
+first user request (older middle messages are dropped). On this 8GB/SSD
+machine the Strata conversation cache held about 69k tokens in practice, and a
+~100k-token prompt that missed the cache took 600 s to prefill, so keeping the
+whole prompt cacheable is what makes each step fast. `JITRL_POLICY_CONTEXT_TOKENS`
+(default 800000) is the absolute ceiling for the conversation part and only
+matters when the prompt budget is raised.
 
 ## Thinking / reasoning
 
