@@ -198,6 +198,8 @@ JitRL reweighting step, so the candidate remains available to the evolver:
 - tracks the recent assistant actions in the current conversation
 - applies a repetition penalty to **memory text candidates**, memory tool
   candidates, and freshly generated candidates that repeat a recent action
+- counts repeated actions over a long history window (default 400 actions),
+  not just the last 12, so slow alternation loops are penalized too
 - keeps all candidates in the reweighting/evolution path; none are filtered
   out for repetition
 - adds a short “do not repeat these exact actions” block to the policy prompt
@@ -205,16 +207,39 @@ JitRL reweighting step, so the candidate remains available to the evolver:
 - repairs common Qwen JSON defects (unescaped quotes/newlines inside strings)
   before falling back to the direct model
 
-The policy log records these counters:
+The policy head is given the **newest** part of the conversation (default
+60000 characters, plus the original user request) instead of the oldest 18000
+characters. This keeps recent tool results and the current state visible even
+after the conversation grows to hundreds of thousands of tokens.
+
+A hard loop breaker forces a final answer when:
+
+- 40 consecutive tool calls were made without any assistant text
+  (`JITRL_MAX_TOOL_STEPS`), or
+- the same action repeated 6 times inside that tool streak
+  (`JITRL_LOOP_REPEAT_LIMIT`).
+
+The breaker calls the model with a dedicated final-answer prompt and returns
+that text as the response, so the harness terminates the turn instead of
+looping forever. The policy log records it under `repetition.loopBreaker` and
+`loopBreaker`:
 
 ```json
 "repetition": {
   "penalizedMemoryRepeats": 0,
   "memoryTextCandidates": 0,
   "chosenPenalty": 0,
-  "warningCount": 0
+  "warningCount": 0,
+  "toolStreak": 0,
+  "maxRepeat": 0,
+  "loopDetected": false,
+  "loopBreaker": null
 }
 ```
+
+Other knobs: `JITRL_POLICY_CONTEXT_CHARS` (default 60000),
+`JITRL_REPETITION_HISTORY_WINDOW` (default 400),
+`JITRL_FINALIZE_MAX_TOKENS` (default 4096).
 
 ## Harness interface
 

@@ -51,8 +51,18 @@ const CONFIG = {
   memoryMaxExtra: Number(env.JITRL_MEMORY_MAX_EXTRA || 3),
   memoryPriorPenalty: Number(env.JITRL_MEMORY_PRIOR_PENALTY || 0.2),
   repetitionWindow: Math.max(1, Number(env.JITRL_REPETITION_WINDOW || 12)),
+  // Penalty counts look at a much longer history than the "do not repeat"
+  // warning block: a loop that alternates between a few actions is still a loop.
+  repetitionHistoryWindow: Math.max(1, Number(env.JITRL_REPETITION_HISTORY_WINDOW || 400)),
   repetitionPenalty: Number(env.JITRL_REPETITION_PENALTY || 0.8),
   repetitionMaxPenalty: Number(env.JITRL_REPETITION_MAX_PENALTY || 4),
+  // Policy head context: keep the newest messages (and the original task), not
+  // the oldest ones. 60000 chars is ~20k tokens and fits the 1M context model.
+  policyContextChars: Math.max(4000, Number(env.JITRL_POLICY_CONTEXT_CHARS || 60000)),
+  // Loop breaker: stop investigating and write the final answer after this many
+  // tool calls without an assistant text, or after one action repeats this often.
+  maxToolSteps: Math.max(1, Number(env.JITRL_MAX_TOOL_STEPS || 40)),
+  loopRepeatLimit: Math.max(1, Number(env.JITRL_LOOP_REPEAT_LIMIT || 6)),
   policyCandidates: Math.max(2, Math.min(5, Number(env.JITRL_POLICY_CANDIDATES || 3))),
   policyAnalysis: env.JITRL_POLICY_ANALYSIS !== '0',
   maxTokens: Number(env.JITRL_POLICY_MAX_TOKENS || 1600),
@@ -190,24 +200,46 @@ function toInternalMessages(messages) {
   })
 }
 
-function serializeConversationChunks(messages, limit = 18000) {
-  const chunks = []
+function messageChunk(message) {
+  const role = message?.role ?? 'user'
+  let text = textOfContent(message?.content)
+  const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : []
+  for (const call of calls) {
+    text += `\n[tool-call name=${call.function?.name ?? call.name} args=${call.function?.arguments ?? call.arguments ?? '{}'}]`
+  }
+  if (!text && role === 'assistant' && message?.reasoning_content) text = String(message.reasoning_content)
+  if (!text || !text.trim()) return ''
+  return `[${role}]\n${truncate(text, role === 'user' ? 6000 : 5000)}`
+}
+
+// The policy head must see the CURRENT state. Walk from the newest message
+// backwards within the budget, then prepend the original user request so the
+// task itself never drops out of the window.
+function serializeConversationChunks(messages, limit = CONFIG.policyContextChars) {
+  const all = (messages ?? []).filter((m) => m && m.role !== 'system')
+  const picked = []
+  const pickedIdx = new Set()
   let used = 0
-  for (const message of messages ?? []) {
-    const role = message?.role ?? 'user'
-    let text = textOfContent(message?.content)
-    const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : []
-    for (const call of calls) {
-      text += `\n[tool-call name=${call.function?.name ?? call.name} args=${call.function?.arguments ?? call.arguments ?? '{}'}]`
-    }
-    if (!text && role === 'assistant' && message?.reasoning_content) text = String(message.reasoning_content)
-    if (!text) continue
-    text = truncate(text, role === 'system' ? 3500 : 5000)
-    const chunk = `[${role}]\n${text}`
+  for (let i = all.length - 1; i >= 0; i--) {
+    const chunk = messageChunk(all[i])
+    if (!chunk) continue
     if (used + chunk.length > limit) break
-    chunks.push(chunk)
+    picked.unshift({ i, chunk })
+    pickedIdx.add(i)
     used += chunk.length + 2
   }
+  const firstUser = all.findIndex((m) => m.role === 'user')
+  if (firstUser >= 0 && !pickedIdx.has(firstUser)) {
+    const chunk = messageChunk(all[firstUser])
+    if (chunk) {
+      picked.unshift({ i: firstUser, chunk })
+      pickedIdx.add(firstUser)
+      used += chunk.length + 2
+    }
+  }
+  const omitted = all.length - picked.length
+  const chunks = picked.map((x) => x.chunk)
+  if (omitted > 0) chunks.unshift(`[earlier conversation omitted: ${omitted} message(s) — showing the original user request and the most recent state]`)
   return chunks
 }
 
@@ -365,6 +397,31 @@ function recentAssistantActions(internal, windowSize) {
   return { counts, byKey, recent }
 }
 
+// Tool calls made after the most recent assistant text. A final answer (or
+// any text block) resets the streak, so multi-turn conversations start fresh.
+function trailingToolActions(internal) {
+  const actions = []
+  for (let i = (internal?.length ?? 0) - 1; i >= 0; i--) {
+    const message = internal[i]
+    if (message?.role !== 'assistant') continue
+    const blocks = message.content ?? []
+    for (let j = blocks.length - 1; j >= 0; j--) {
+      const block = blocks[j]
+      if (block?.type === 'tool-call') {
+        const tool = String(block.name ?? '')
+        if (tool) actions.push({ kind: 'tool', tool, args: parseToolArguments(block.arguments) })
+      } else if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+        return actions
+      }
+    }
+  }
+  return actions
+}
+
+function trailingToolCalls(internal) {
+  return trailingToolActions(internal).length
+}
+
 function describeRepeatedAction(key, action, count) {
   const snippet = (value, max = 160) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
   if (action?.kind === 'tool') {
@@ -421,11 +478,49 @@ ${JSON.stringify(POLICY_EXAMPLE)}
 ${CONFIG.policyAnalysis ? 'Keep analysis to one short sentence; do not add per-candidate reasoning fields.' : 'Do not include analysis or reasoning fields.'}
 Do not put markdown fences around the JSON.`
 
+const FINALIZE_SYSTEM = `You are the final-answer writer for an autonomous coding agent. The agent has spent too many tool calls without answering the user. Using only facts already established in the conversation, write the final response to the user now. Do not call tools and do not propose more investigation. Be concise and truthful: list what was verified and what could not be verified.`
+
+// Loop breaker: stop the tool loop and force a real final answer instead of
+// another tool call (or another "I will search ..." narration).
+async function synthesizeFinalAnswer(conversationChunks, info) {
+  const conversation = conversationChunks.join('\n\n')
+  const request = {
+    model: CONFIG.upstreamModel,
+    messages: [
+      { role: 'system', content: FINALIZE_SYSTEM },
+      {
+        role: 'user',
+        content: `PROGRESS: ${info.toolStreak} consecutive tool calls without an assistant text (limit ${info.limit}); most repeated single action ${info.maxRepeat}x.\n\nWrite the final answer to the user now.\n\nCONVERSATION\n${conversation}`,
+      },
+    ],
+    temperature: 0.2,
+    max_tokens: Number(env.JITRL_FINALIZE_MAX_TOKENS || 4096),
+    reasoning_effort: env.JITRL_FINALIZE_REASONING_EFFORT || 'none',
+    stream: false,
+  }
+  const data = await upstream(request, CONFIG.policyTimeoutMs)
+  const text = String(data?.choices?.[0]?.message?.content ?? '').trim()
+  if (!text) throw new Error('loop breaker produced an empty final answer')
+  return text
+}
+
 async function preparePolicy(body) {
   const tools = normalizeTools(body.tools)
   const messages = Array.isArray(body.messages) ? body.messages : []
   const internal = toInternalMessages(messages)
   const recent = recentAssistantActions(internal, CONFIG.repetitionWindow)
+  const history = recentAssistantActions(internal, CONFIG.repetitionHistoryWindow)
+  const trailing = trailingToolActions(internal)
+  const toolStreak = trailing.length
+  let maxRepeat = 0
+  const trailingCounts = new Map()
+  for (const action of trailing) {
+    const k = actionKey(action)
+    const count = (trailingCounts.get(k) ?? 0) + 1
+    trailingCounts.set(k, count)
+    if (count > maxRepeat) maxRepeat = count
+  }
+  const loopDetected = toolStreak >= CONFIG.maxToolSteps || maxRepeat >= CONFIG.loopRepeatLimit
   const repeated = [...recent.counts.entries()]
     .sort((a, b) => b[1] - a[1])
     .slice(0, 8)
@@ -433,12 +528,14 @@ async function preparePolicy(body) {
   const guardText = repeated.length
     ? `RECENT ACTIONS (do not emit any of these exact actions again; change approach, inspect the current state, or answer the user):\n${repeated.join('\n')}`
     : ''
+  const progressText = `PROGRESS: ${toolStreak} consecutive tool call(s) since the last assistant text (limit ${CONFIG.maxToolSteps}); most repeated single action ${maxRepeat}x (limit ${CONFIG.loopRepeatLimit}).${loopDetected ? '\nLOOP BREAKER: stop investigating. Write the final answer from what has already been gathered; state clearly what could not be verified.' : ''}`
   const conversationChunks = serializeConversationChunks(messages)
   const conversation = conversationChunks.join('\n\n')
   const toolText = serializeTools(tools)
   const imageParts = collectImageParts(messages)
   const stable = `AVAILABLE TOOLS\n${toolText}\n\nDecide the next action. Existing tool results and the user's request are authoritative. If the task is complete, include a text candidate. Return exactly ${CONFIG.policyCandidates} candidates and best_action. The following user messages contain any attached images and the current conversation.`
-  const prompt = `${stable}\n\nCURRENT CONVERSATION\n${conversation}${imageParts.length ? `\n\n[${imageParts.length} attached image(s)]` : ''}${guardText ? `\n\n${guardText}` : ''}`
+  const promptExtra = `${guardText ? `${guardText}\n\n` : ''}${progressText}`
+  const prompt = `${stable}\n\nCURRENT CONVERSATION\n${conversation}${imageParts.length ? `\n\n[${imageParts.length} attached image(s)]` : ''}\n\n${promptExtra}`
   const request = {
     model: CONFIG.upstreamModel,
     messages: [
@@ -452,7 +549,7 @@ async function preparePolicy(body) {
         ],
       }] : []),
       ...conversationChunks.map((content) => ({ role: 'user', content })),
-      ...(guardText ? [{ role: 'user', content: guardText }] : []),
+      { role: 'user', content: promptExtra },
     ],
     temperature: CONFIG.temperature,
     max_tokens: CONFIG.maxTokens,
@@ -483,7 +580,8 @@ async function preparePolicy(body) {
   const key = String(body.task_key || body.taskKey || taskKey(internal))
   const step = messages.filter((m) => m?.role === 'assistant').length + 1
   let ws = String(body.workspace_digest || env.JITRL_WORKSPACE_DIGEST || 'none')
-  if (ws === 'none' && env.JITRL_AUTO_WORKSPACE_DIGEST !== '0' && /Current working directory:\s*"/.test(conversation)) {
+  const hasCwd = messages.some((m) => /Current working directory:\s*"/.test(textOfContent(m?.content)))
+  if (ws === 'none' && env.JITRL_AUTO_WORKSPACE_DIGEST !== '0' && hasCwd) {
     try {
       ws = await workspaceDigest(internal)
     } catch {
@@ -498,11 +596,33 @@ async function preparePolicy(body) {
     memoryPriorPenalty: CONFIG.memoryPriorPenalty,
     repetitionPenalty: CONFIG.repetitionPenalty,
     repetitionMaxPenalty: CONFIG.repetitionMaxPenalty,
-    repetitionCounts: recent.counts,
+    repetitionCounts: history.counts,
   }, state, key, null)
   const chosen = chooseCandidate(weighted.candidates)
+  let finalChosen = chosen
+  let loopInfo = null
+  if (loopDetected) {
+    loopInfo = {
+      reason: toolStreak >= CONFIG.maxToolSteps ? 'tool-budget' : 'repeat-limit',
+      toolStreak, maxRepeat, limit: CONFIG.maxToolSteps, repeatLimit: CONFIG.loopRepeatLimit, forced: false,
+    }
+    try {
+      const finalText = await synthesizeFinalAnswer(conversationChunks, { toolStreak, maxRepeat, limit: CONFIG.maxToolSteps })
+      if (finalText) {
+        finalChosen = {
+          kind: 'text', text: finalText, source: 'loop-breaker', index: 0, confidence: 100,
+          z: 0, z_updated: 0, repetitionPenalty: 0, repeatedInConversation: 0,
+        }
+        loopInfo.forced = true
+      }
+    } catch (error) {
+      loopInfo.error = String(error)
+      log('loop breaker finalize failed:', String(error))
+    }
+  }
   const repetition = {
     window: CONFIG.repetitionWindow,
+    historyWindow: CONFIG.repetitionHistoryWindow,
     recentKeys: [...recent.counts.entries()].map(([keyValue, count]) => ({ key: keyValue, count })),
     // A repeated candidate is kept and reweighted; this records how many
     // memory candidates carried a repetition penalty, not how many were dropped.
@@ -510,11 +630,15 @@ async function preparePolicy(body) {
     memoryTextCandidates: weighted.candidates.filter((c) => c.source === 'memory' && c.kind === 'text').length,
     chosenPenalty: chosen.repetitionPenalty ?? 0,
     warningCount: repeated.length,
+    toolStreak,
+    maxRepeat,
+    loopDetected,
+    loopBreaker: loopInfo,
   }
   const sessionId = String(body.session_id || body.user || key)
-  const action = chosen.kind === 'tool'
-    ? { kind: 'tool', tool: chosen.tool, args: chosen.args ?? {} }
-    : { kind: 'text', text: chosen.text ?? '' }
+  const action = finalChosen.kind === 'tool'
+    ? { kind: 'tool', tool: finalChosen.tool, args: finalChosen.args ?? {} }
+    : { kind: 'text', text: finalChosen.text ?? '' }
 
   const session = trajectories.sessions[sessionId] ?? { taskKey: key, steps: [] }
   session.taskKey = key
@@ -525,17 +649,18 @@ async function preparePolicy(body) {
 
   await writeJson(join(CONFIG.policyLogDir, `policy-${Date.now()}-${randomUUID()}.json`), {
     at: new Date().toISOString(), prompt, raw, parsed, candidates: weighted.candidates,
-    chosen, memory: weighted.summary, repetition, step, taskKey: key, stateText: state,
+    chosen: finalChosen, policyChosen: chosen, loopBreaker: loopInfo,
+    memory: weighted.summary, repetition, step, taskKey: key, stateText: state,
     usage: data?.usage ?? null, sessionId, tools: tools.map((t) => t.name),
   })
 
   return {
     data,
-    chosen,
+    chosen: finalChosen,
     usage: data?.usage ?? null,
     conversation,
     images: imageParts,
-    meta: { taskKey: key, step, stateText: state, sessionId, memory: weighted.summary, repetition },
+    meta: { taskKey: key, step, stateText: state, sessionId, memory: weighted.summary, repetition, loopBreaker: loopInfo },
   }
 }
 
